@@ -40,6 +40,7 @@ namespace wolf
     // encoded in the low two address bits (2 = 8in32 yields big-endian data for the CPU).
     static void WriteMemory(uint32_t addressWithEndian, uint32_t value)
     {
+        LOGT("GPU mem write %08X = %08X", addressWithEndian, value);
         uint32_t addr = GpuPhysToGuest(addressWithEndian & ~3u);
         uint32_t raw = SwapEndian(value, addressWithEndian & 3);
         memcpy(Host(addr), &raw, 4);
@@ -74,9 +75,12 @@ namespace wolf
         RendererOnRegisterWrite(index, value);
     }
 
-    static void DispatchInterrupt(uint32_t source)
+    // The Direct3D interrupt handler uses the current processor number (PCR+0x10C) to find the
+    // callback slot that belongs to that hardware thread.
+    static void DispatchInterrupt(uint32_t source, uint32_t cpu = 2)
     {
-        if (!g_gpu.interruptCallback) return;
+        if (!g_gpu.interruptCallback || !t_currentThread) return;
+        Store8(t_currentThread->pcr + 0x10C, uint8_t(cpu));
         GuestInvoke(g_gpu.interruptCallback, { source, g_gpu.interruptData });
     }
 
@@ -141,6 +145,8 @@ namespace wolf
         uint32_t count = ((header >> 16) & 0x3FFF) + 1;
         std::vector<uint32_t> d(count);
         for (uint32_t i = 0; i < count; i++) d[i] = r.Read();
+        if (g_logLevel <= LogLevel::Trace && opcode != 0x2D && opcode != 0x55 && opcode != 0x22 && opcode != 0x36)
+            LOGT("PM4 %02X [%u] %08X %08X %08X %08X", opcode, count, d[0], count > 1 ? d[1] : 0, count > 2 ? d[2] : 0, count > 3 ? d[3] : 0);
 
         switch (opcode)
         {
@@ -167,7 +173,7 @@ namespace wolf
                 if (EvaluateCondition(info, value & mask, ref)) break;
                 if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(500))
                 {
-                    LOGW("GPU WAIT_REG_MEM timed out (%s %08X value %08X ref %08X)", (info & 0x10) ? "mem" : "reg", poll, value & mask, ref);
+                    LOGW("GPU WAIT_REG_MEM timed out (info %08X %s %08X value %08X mask %08X ref %08X)", info, (info & 0x10) ? "mem" : "reg", poll, value, mask, ref);
                     break;
                 }
                 if (!s_running) return false;
@@ -232,8 +238,9 @@ namespace wolf
         case 0x5B: // EVENT_WRITE_ZPD
             break;
 
-        case 0x54: // INTERRUPT
-            DispatchInterrupt(1);
+        case 0x54: // INTERRUPT (one call per CPU bit)
+            for (uint32_t cpu = 0; cpu < 6; cpu++)
+                if (d[0] & (1u << cpu)) DispatchInterrupt(1, cpu);
             break;
 
         case 0x2D: // SET_CONSTANT
@@ -343,6 +350,16 @@ namespace wolf
         }
     }
 
+    // Status registers the CPU polls directly (values as reported by real hardware / Xenia).
+    static void RefreshStatusRegisters()
+    {
+        GpuWriteRegisterRaw(0x0F00, 0x08100748);  // RB_EDRAM_TIMING
+        GpuWriteRegisterRaw(0x0F01, 0x0000200E);  // RB_BC_CONTROL
+        GpuWriteRegisterRaw(0x194C, 0x000002D0);  // D1MODE_V_COUNTER
+        GpuWriteRegisterRaw(0x1951, 0x00000001);  // display interrupt status: vblank
+        GpuWriteRegisterRaw(0x1961, 0x050002D0);  // D1MODE_VIEWPORT_SIZE 1280x720
+    }
+
     static void VsyncThread()
     {
         ThreadCreateHelper("GPU vsync");
@@ -354,6 +371,7 @@ namespace wolf
             next += std::chrono::microseconds(16667);
             std::this_thread::sleep_until(next);
             g_gpu.vblankCount++;
+            RefreshStatusRegisters();
             DispatchInterrupt(0);
             auto now = std::chrono::steady_clock::now();
             if (now - lastReport > std::chrono::seconds(5))
@@ -368,6 +386,7 @@ namespace wolf
 
     void GpuInit()
     {
+        RefreshStatusRegisters();
         s_running = true;
         s_cpThread = PlatformCreateThread(CommandProcessorThread, 64ull << 20);
         s_vsyncThread = PlatformCreateThread(VsyncThread, 64ull << 20);
@@ -488,10 +507,18 @@ WOLF_IMPORT(VdSetGraphicsInterruptCallback)
 WOLF_IMPORT(VdSwap)
 {
     // (buffer_ptr, fetch_ptr, unk, unk, unk, unk, frontbuffer_ptr, color_format_ptr, color_space_ptr, width_ptr, height_ptr)
+    // (buffer_ptr, fetch_ptr, unk, system_cmd_buffer, unk, frontbuffer_ptr, format_ptr, color_space_ptr, width, height)
     uint32_t buffer = ARG_U32(3), fetch = ARG_U32(4);
-    uint32_t frontbuffer = ARG_U32(9) ? Load32(ARG_U32(9)) : 0;
-    uint32_t width = Load32(ctx.r1.u32 + 0x5C) ? Load32(Load32(ctx.r1.u32 + 0x5C)) : 1280;
-    uint32_t height = Load32(ctx.r1.u32 + 0x64) ? Load32(Load32(ctx.r1.u32 + 0x64)) : 720;
+    auto valueOrPointer = [](uint32_t v) { return v >= 0x10000 ? Load32(v) : v; };
+    uint32_t frontbuffer = ARG_U32(8) >= 0x10000 ? Load32(ARG_U32(8)) : 0;
+    uint32_t width = valueOrPointer(Load32(ctx.r1.u32 + 0x54));
+    uint32_t height = valueOrPointer(Load32(ctx.r1.u32 + 0x5C));
+    static bool logged = false;
+    if (!logged)
+    {
+        logged = true;
+        LOGI("VdSwap: buffer %08X fetch %08X frontbuffer %08X %ux%u", buffer, fetch, frontbuffer, width, height);
+    }
     (void)fetch;
     // 64 dwords reserved by the caller: our swap packet + NOP padding
     Store32(buffer, (3u << 30) | (62u << 16) | (0x64u << 8));

@@ -98,6 +98,15 @@ int main(int argc, char** argv)
     if (!MemoryInit()) return 1;
     InputInit();
     FileSystemInit(gameDir, dataDir);
+    {
+        // The devkit build reads its command line from devkit:\Tungsten\cmdline.txt
+        std::error_code ec;
+        fs::path cmdDir = fs::u8path(dataDir) / "hdd" / "Tungsten";
+        fs::create_directories(cmdDir, ec);
+        std::ofstream cmd(cmdDir / "cmdline.txt", std::ios::trunc);
+        cmd << g_commandLineExtra;
+        if (!g_commandLineExtra.empty()) LOGI("Engine command line: %s", g_commandLineExtra.c_str());
+    }
     if (!LoadExecutable(ToUtf8(fs::u8path(gameDir) / "Tungsten.xex")))
     {
         PlatformMessageBox("projectwolf", "Tungsten.xex konnte nicht geladen werden. Details in projectwolf.log.");
