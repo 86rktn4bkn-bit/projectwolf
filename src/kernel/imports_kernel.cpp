@@ -76,9 +76,21 @@ WOLF_IMPORT(KeSetCurrentStackPointers)
     RET(0);
 }
 
+namespace wolf { std::string GuestBacktrace(uint32_t r1, int maxFrames); }
+
 WOLF_IMPORT(KeDelayExecutionThread)
 {
     // (processor_mode, alertable, interval)
+    if (g_logLevel <= LogLevel::Trace && t_currentThread)
+    {
+        static thread_local uint64_t lastLog = 0;
+        uint64_t now = TimebaseNow();
+        if (now - lastLog > 50000000ull)
+        {
+            lastLog = now;
+            LOGT("Thread %u sleeps; guest stack:%s", t_currentThread->threadId, GuestBacktrace(ctx.r1.u32, 10).c_str());
+        }
+    }
     int64_t rel = TimeoutToRelativeTicks(ARG_U32(5));
     bool alertable = ARG_U32(4) != 0;
     if (alertable)

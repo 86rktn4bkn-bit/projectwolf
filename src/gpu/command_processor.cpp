@@ -56,6 +56,8 @@ namespace wolf
 
     void GpuWriteRegister(uint32_t index, uint32_t value)
     {
+        if (g_logLevel <= LogLevel::Trace && ((index >= 0x0578 && index <= 0x057F) || index == 0x01DC || index == 0x01DD))
+            LOGT("GPU reg %04X = %08X", index, value);
         GpuWriteRegisterRaw(index, value);
         if (index >= 0x0578 && index <= 0x057F)
         {
@@ -66,6 +68,7 @@ namespace wolf
             {
                 uint32_t addr = GpuReadRegister(0x01DD);
                 Store32(GpuPhysToGuest(addr + n * 4), value);
+                LOGT("GPU scratch write-back %08X = %08X", GpuPhysToGuest(addr + n * 4), value);
             }
         }
         else if (index == 0x0A31) // COHER_STATUS_HOST
@@ -154,7 +157,7 @@ namespace wolf
         case 0x48: // ME_INIT
         case 0x3B: // INVALIDATE_STATE
         case 0x26: // WAIT_FOR_IDLE
-        case 0x50: case 0x51: case 0x60: case 0x61: // bin masks
+        case 0x50: case 0x51: case 0x60: case 0x61: case 0x62: case 0x63: // bin masks/selects
         case 0x5E: // CONTEXT_UPDATE
             break;
 
@@ -174,6 +177,12 @@ namespace wolf
                 if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(500))
                 {
                     LOGW("GPU WAIT_REG_MEM timed out (info %08X %s %08X value %08X mask %08X ref %08X)", info, (info & 0x10) ? "mem" : "reg", poll, value, mask, ref);
+                    if (info & 0x10)
+                    {
+                        uint32_t g = GpuPhysToGuest(poll & ~3u) & ~0x1Fu;
+                        LOGW("  block %08X: %08X %08X %08X %08X %08X %08X %08X %08X", g, Load32(g), Load32(g + 4), Load32(g + 8), Load32(g + 12),
+                             Load32(g + 16), Load32(g + 20), Load32(g + 24), Load32(g + 28));
+                    }
                     break;
                 }
                 if (!s_running) return false;
@@ -314,6 +323,13 @@ namespace wolf
 
     static void ExecuteBuffer(uint32_t address, uint32_t dwords, int depth)
     {
+        if (g_logLevel <= LogLevel::Trace && dwords <= 16)
+        {
+            std::string dump;
+            char tmp[16];
+            for (uint32_t i = 0; i < dwords; i++) { snprintf(tmp, sizeof(tmp), " %08X", Load32(address + i * 4)); dump += tmp; }
+            LOGT("IB %08X:%s", address, dump.c_str());
+        }
         PacketReader r{ address, dwords, 0, false };
         while (r.pos < dwords)
             if (!ExecutePacket(r, depth)) break;
@@ -474,7 +490,8 @@ WOLF_IMPORT(VdInitializeRingBuffer)
 {
     // (ring_physical_address, log2_size_bytes)
     g_gpu.ringBase = GpuPhysToGuest(ARG_U32(3));
-    g_gpu.ringSizeDwords = (1u << ARG_U32(4)) / 4;
+    // size_log2 is in units of 8 bytes (quad words), like the CP_RB_CNTL register field
+    g_gpu.ringSizeDwords = (1u << (ARG_U32(4) + 3)) / 4;
     g_gpu.rptr = 0;
     LOGI("GPU ring buffer at %08X, %u dwords", g_gpu.ringBase, g_gpu.ringSizeDwords);
     RET(0);

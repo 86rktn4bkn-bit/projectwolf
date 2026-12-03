@@ -36,6 +36,25 @@ namespace wolf
         return (pc - best < 0x200000) ? guest : 0;
     }
 
+    // Walks the guest stack (back chain at 0(r1), saved LR at -8 of the caller frame).
+    std::string GuestBacktrace(uint32_t r1, int maxFrames)
+    {
+        std::string out;
+        uint32_t fp = r1;
+        for (int i = 0; i < maxFrames; i++)
+        {
+            if (fp < 0x10000 || fp >= 0xC0000000) break;
+            uint32_t next = Load32(fp);
+            if (next <= fp || next - fp > 0x100000) break;
+            uint32_t lr = Load32(next - 8);
+            char tmp[16];
+            snprintf(tmp, sizeof(tmp), " %08X", lr);
+            out += tmp;
+            fp = next;
+        }
+        return out;
+    }
+
     static void Report(uintptr_t pc, uintptr_t faultAddress)
     {
         GuestThread* t = t_currentThread;
@@ -52,6 +71,7 @@ namespace wolf
         {
             PPCContext& c = *t->ctx;
             LOGE("  r1=%08X r3=%08X r4=%08X r5=%08X r6=%08X r13=%08X", c.r1.u32, c.r3.u32, c.r4.u32, c.r5.u32, c.r6.u32, c.r13.u32);
+            LOGE("  guest return addresses:%s", GuestBacktrace(c.r1.u32, 16).c_str());
         }
         LogFlush();
     }
