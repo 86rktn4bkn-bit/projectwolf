@@ -56,7 +56,9 @@ where ninja >nul 2>nul || (
 cd /d "%~dp0"
 echo.
 echo [1/2] Konfigurieren und Tungsten.xex nach C++ uebersetzen ...
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DWOLF_XEX_PATH="%XEX%"
+set "CLANGCL=%VSINSTALL%\VC\Tools\Llvm\x64\bin\clang-cl.exe"
+if not exist "%CLANGCL%" set "CLANGCL=clang-cl"
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER="%CLANGCL%" -DCMAKE_CXX_COMPILER="%CLANGCL%" -DWOLF_XEX_PATH="%XEX%"
 if errorlevel 1 (
     echo Konfigurieren fehlgeschlagen.
     pause

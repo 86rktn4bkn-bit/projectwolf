@@ -27,7 +27,7 @@ namespace wolf
 
     struct ExportName { uint32_t ordinal; const char* name; };
 
-#define XE_EXPORT(MODULE, ORDINAL, NAME, TYPE) { ORDINAL, #NAME },
+#define XE_EXPORT(MODULE, ORDINAL, NAME, TYPE) { ORDINAL, #NAME }
     static const ExportName s_xamExports[] = {
 #include <xbox/xam_table.inc>
     };

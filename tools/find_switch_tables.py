@@ -31,12 +31,22 @@ def main():
     def u8(addr): return pe[addr - image_base]
     def u16(addr): return struct.unpack_from('>H', pe, addr - image_base)[0]
 
+    # function starts from .pdata bound tables without an explicit range check
+    starts = []
+    for name, va, size, ch in secs:
+        if name == '.pdata':
+            for i in range(size // 8):
+                starts.append(word(va + i * 8))
+    starts.sort()
+
     tables, failed = [], []
     for name, va, size, ch in secs:
         if not ch & 0x20: continue
         for addr in range(va, va + size, 4):
             if word(addr) != 0x4E800420: continue  # bctr
             res = analyse(addr, va, word, u8, u16)
+            if res is None:
+                res = analyse_unbounded(addr, va, va + size, word, starts)
             if res is None: continue
             if isinstance(res, str): failed.append((addr, res)); continue
             tables.append(res)
@@ -191,6 +201,51 @@ def analyse(bctr, sec_start, word, u8, u16):
             full.append(labels[j >> scale] if j % (1 << scale) == 0 else default)
         labels = full
     return {'base': bctr, 'r': reg, 'default': default, 'labels': labels}
+
+def analyse_unbounded(bctr, sec_start, sec_end, word, starts):
+    """Jump tables whose index is range checked elsewhere (state machines):
+       lis rT,hi ; slwi rS,rI,2 ; addi rT,rT,lo ; lwzx rS,rT,rS ; mtctr rS ; bctr  (any order)"""
+    import bisect
+    w_mtctr = word(bctr - 4)
+    if (w_mtctr >> 26) != 31 or ((w_mtctr >> 1) & 0x3FF) != 467: return None
+    src = (w_mtctr >> 21) & 31
+    hi = lo = None; idx = None; base_reg = None
+    a = bctr - 8
+    lwzx_found = False
+    while a >= max(sec_start, bctr - 4 * 12):
+        w = word(a); op = w >> 26
+        if op == 31 and ((w >> 1) & 0x3FF) == 23 and ((w >> 21) & 31) == src and not lwzx_found:
+            lwzx_found = True
+            ra, rb = (w >> 16) & 31, (w >> 11) & 31
+            base_reg, off_reg = ra, rb
+        elif lwzx_found and op == 21 and ((w >> 16) & 31) == off_reg and idx is None:
+            sh = (w >> 11) & 31; mb = (w >> 6) & 31; me = (w >> 1) & 31
+            if sh == 2 and mb == 0 and me == 29: idx = (w >> 21) & 31
+        elif lwzx_found and op == 14 and ((w >> 21) & 31) == base_reg and lo is None:
+            lo = w & 0xFFFF
+            if lo & 0x8000: lo -= 0x10000
+        elif lwzx_found and op == 15 and ((w >> 21) & 31) == base_reg and ((w >> 16) & 31) == 0 and hi is None:
+            hi = w & 0xFFFF
+            if hi & 0x8000: hi -= 0x10000
+        elif op in (16, 18) or w == 0x4E800020:
+            break
+        a -= 4
+    if None in (hi, lo, idx): return None
+    table = ((hi << 16) + lo) & 0xFFFFFFFF
+    i = bisect.bisect_right(starts, bctr)
+    fn_end = starts[i] if i < len(starts) else sec_end
+    labels = []
+    t = table
+    while len(labels) < 512:
+        try:
+            v = word(t)
+        except Exception:
+            break
+        if not (bctr < v < fn_end) or (v & 3): break
+        labels.append(v)
+        t += 4
+    if len(labels) < 2: return None
+    return {'base': bctr, 'r': idx, 'default': labels[0], 'labels': labels}
 
 if __name__ == '__main__':
     main()

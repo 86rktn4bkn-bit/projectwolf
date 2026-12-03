@@ -3114,6 +3114,24 @@ labels = [
 ]
 
 [[switch]]
+base = 0x827DE214
+r = 4
+default = 0x827DE244
+labels = [
+    0x827DE244,
+    0x827DE250,
+    0x827DE250,
+    0x827DE25C,
+    0x827DE25C,
+    0x827DE25C,
+    0x827DE268,
+    0x827DE274,
+    0x827DE280,
+    0x827DE28C,
+    0x827DE298,
+]
+
+[[switch]]
 base = 0x827DEAB4
 r = 11
 default = 0x827DEAEC
@@ -3347,6 +3365,34 @@ labels = [
     0x828E2D50,
     0x828E2D10,
     0x828E2D30,
+]
+
+[[switch]]
+base = 0x828EB138
+r = 10
+default = 0x828EB190
+labels = [
+    0x828EB190,
+    0x828EB19C,
+    0x828EB1A8,
+    0x828EB1E0,
+    0x828EB1F0,
+    0x828EB244,
+    0x828EB25C,
+    0x828EB274,
+    0x828EB28C,
+    0x828EB2A4,
+    0x828EB2BC,
+    0x828EB304,
+    0x828EB350,
+    0x828EB38C,
+    0x828EB3C8,
+    0x828EB404,
+    0x828EB440,
+    0x828EB47C,
+    0x828EB4B8,
+    0x828EB508,
+    0x828EB558,
 ]
 
 [[switch]]
@@ -3665,6 +3711,29 @@ labels = [
 ]
 
 [[switch]]
+base = 0x82A535E8
+r = 11
+default = 0x82A536C4
+labels = [
+    0x82A536C4,
+    0x82A536C4,
+    0x82A5372C,
+    0x82A536C4,
+    0x82A5372C,
+    0x82A5372C,
+    0x82A5372C,
+    0x82A5362C,
+    0x82A5372C,
+    0x82A5372C,
+    0x82A5372C,
+    0x82A5372C,
+    0x82A5372C,
+    0x82A5372C,
+    0x82A5372C,
+    0x82A5370C,
+]
+
+[[switch]]
 base = 0x82A5E1B4
 r = 11
 default = 0x82A5E240
@@ -3921,6 +3990,53 @@ labels = [
 ]
 
 [[switch]]
+base = 0x82B38E28
+r = 26
+default = 0x82B38ECC
+labels = [
+    0x82B38ECC,
+    0x82B38F4C,
+    0x82B38FBC,
+    0x82B3902C,
+    0x82B3909C,
+    0x82B396D0,
+    0x82B3971C,
+    0x82B39684,
+    0x82B39768,
+    0x82B39554,
+    0x82B39638,
+    0x82B39E50,
+    0x82B39E50,
+    0x82B39E50,
+    0x82B39E50,
+    0x82B397B4,
+    0x82B39E50,
+    0x82B39E50,
+    0x82B39E50,
+    0x82B3910C,
+    0x82B39E50,
+    0x82B39218,
+    0x82B39388,
+    0x82B397D8,
+    0x82B39848,
+    0x82B398B8,
+    0x82B39928,
+    0x82B39998,
+    0x82B39A08,
+    0x82B39A78,
+    0x82B39AE8,
+    0x82B3929C,
+    0x82B39308,
+    0x82B39454,
+    0x82B394A0,
+    0x82B39B58,
+    0x82B39BD0,
+    0x82B39C04,
+    0x82B39CE0,
+    0x82B39D48,
+]
+
+[[switch]]
 base = 0x82B46730
 r = 11
 default = 0x82B46B58
@@ -3945,6 +4061,25 @@ labels = [
     0x82B46B58,
     0x82B46B58,
     0x82B46B24,
+]
+
+[[switch]]
+base = 0x82B515E8
+r = 8
+default = 0x82B5166C
+labels = [
+    0x82B5166C,
+    0x82B516B4,
+    0x82B5189C,
+    0x82B5189C,
+    0x82B5189C,
+    0x82B516F8,
+    0x82B51774,
+    0x82B517F0,
+    0x82B5189C,
+    0x82B5189C,
+    0x82B5189C,
+    0x82B5161C,
 ]
 
 [[switch]]
@@ -4767,6 +4902,28 @@ labels = [
     0x82E4ADB8,
     0x82E4ADB8,
     0x82E4ADB8,
+]
+
+[[switch]]
+base = 0x82E53214
+r = 11
+default = 0x82E53254
+labels = [
+    0x82E53254,
+    0x82E5327C,
+    0x82E5325C,
+    0x82E5325C,
+    0x82E5325C,
+    0x82E5325C,
+    0x82E5325C,
+    0x82E5325C,
+    0x82E5325C,
+    0x82E5326C,
+    0x82E5325C,
+    0x82E53264,
+    0x82E5325C,
+    0x82E5325C,
+    0x82E53274,
 ]
 
 [[switch]]
@@ -5615,6 +5772,25 @@ labels = [
     0x82EB05CC,
     0x82EB0724,
     0x82EB06F8,
+]
+
+[[switch]]
+base = 0x82EBF19C
+r = 11
+default = 0x82EBF1D0
+labels = [
+    0x82EBF1D0,
+    0x82EBF1F4,
+    0x82EBF210,
+    0x82EBF280,
+    0x82EBF238,
+    0x82EBF25C,
+    0x82EBF1E8,
+    0x82EBF268,
+    0x82EBF274,
+    0x82EBF2E0,
+    0x82EBF2EC,
+    0x82EBF1DC,
 ]
 
 [[switch]]
@@ -11135,6 +11311,42 @@ labels = [
     0x83224308,
     0x83224964,
     0x83224A2C,
+]
+
+[[switch]]
+base = 0x8322B19C
+r = 17
+default = 0x8322B214
+labels = [
+    0x8322B214,
+    0x8322B394,
+    0x8322B448,
+    0x8322B4DC,
+    0x8322B56C,
+    0x8322B614,
+    0x8322B6D4,
+    0x8322B794,
+    0x8322B850,
+    0x8322B8F4,
+    0x8322B95C,
+    0x8322B988,
+    0x8322B994,
+    0x8322BA88,
+    0x8322BAF4,
+    0x8322BB50,
+    0x8322BBD8,
+    0x8322BCF4,
+    0x8322C01C,
+    0x8322C21C,
+    0x8322C284,
+    0x8322C408,
+    0x8322C490,
+    0x8322C53C,
+    0x8322C564,
+    0x8322C644,
+    0x8322C6F0,
+    0x8322C6F8,
+    0x8322C84C,
 ]
 
 [[switch]]
