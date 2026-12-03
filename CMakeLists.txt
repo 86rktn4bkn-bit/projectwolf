@@ -162,6 +162,8 @@ set(WOLF_RUNTIME_SOURCES
     src/gpu/command_processor.cpp
     src/gpu/renderer_window.cpp
     src/gpu/xenos_shader.cpp
+    src/gpu/texture_convert.cpp
+    src/gpu/renderer_d3d12.cpp
     src/input/input.cpp)
 
 if (WOLF_SKIP_RECOMP)
@@ -179,7 +181,7 @@ target_link_libraries(projectwolf PRIVATE WolfPPC WolfXenonUtils)
 target_compile_options(projectwolf PRIVATE ${WOLF_ARCH_FLAGS} ${WOLF_NOALIAS})
 target_compile_definitions(projectwolf PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
 if (WIN32)
-    target_link_libraries(projectwolf PRIVATE xinput ole32 uuid shell32 user32 gdi32)
+    target_link_libraries(projectwolf PRIVATE xinput ole32 uuid shell32 user32 gdi32 d3d12 dxgi d3dcompiler)
     if (MSVC)
         target_compile_options(projectwolf PRIVATE /EHsc)
         target_link_options(projectwolf PRIVATE /STACK:16777216)

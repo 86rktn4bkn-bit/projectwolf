@@ -1,5 +1,6 @@
-// Window + status display. On Windows a real window is created (keyboard input, status text);
-// elsewhere the renderer runs headless. Draw translation to D3D12 is not part of this file yet.
+// Window + renderer front end. On Windows a real window is created (keyboard input) and the
+// D3D12 backend draws into it; if D3D12 is unavailable a GDI status text is shown instead.
+// Elsewhere the renderer runs headless.
 #include "renderer.h"
 #include "gpu.h"
 #include "../core/log.h"
@@ -16,9 +17,14 @@
 #include "../core/guest.h"
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
+#include "renderer_d3d12.h"
 #endif
 
 namespace wolf
@@ -26,6 +32,8 @@ namespace wolf
     static std::atomic<uint64_t> s_shaderLoads{ 0 };
     static std::atomic<uint32_t> s_lastWidth{ 1280 }, s_lastHeight{ 720 };
     static bool s_headless = true;
+    std::string g_rendererCacheDir;   // set by main (wolfdata/shadercache)
+    bool g_disableD3D12 = false;      // --no-d3d12
 
 #ifdef _WIN32
     static HWND s_window = nullptr;
@@ -34,6 +42,9 @@ namespace wolf
     {
         switch (msg)
         {
+        case WM_ERASEBKGND:
+            if (d3d12::IsActive()) return 1;
+            break;
         case WM_CLOSE:
             DestroyWindow(hwnd);
             return 0;
@@ -60,6 +71,11 @@ namespace wolf
         {
             PAINTSTRUCT ps;
             HDC dc = BeginPaint(hwnd, &ps);
+            if (d3d12::IsActive())
+            {
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
             RECT rc;
             GetClientRect(hwnd, &rc);
             FillRect(dc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
@@ -69,7 +85,7 @@ namespace wolf
             snprintf(text, sizeof(text),
                      "projectwolf - Wolfenstein (Feb 23 2013 Prototyp)\n\n"
                      "Frames: %llu   Draws: %llu   VBlanks: %llu   Shader-Uploads: %llu\n\n"
-                     "Die Spiellogik laeuft. Die 3D-Ausgabe (D3D12) ist noch nicht eingebaut.\n"
+                     "Die Spiellogik laeuft, aber D3D12 konnte nicht gestartet werden (siehe Log).\n"
                      "Log: projectwolf.log neben der EXE.",
                      (unsigned long long)g_gpu.frameCount.load(), (unsigned long long)g_gpu.drawCount.load(),
                      (unsigned long long)g_gpu.vblankCount.load(), (unsigned long long)s_shaderLoads.load());
@@ -99,7 +115,13 @@ namespace wolf
         AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
         s_window = CreateWindowExW(0, L"projectwolf", L"Wolfenstein (Feb 23 2013) - projectwolf", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                                    CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, wc.hInstance, nullptr);
-        return s_window != nullptr;
+        if (!s_window) return false;
+        if (!g_disableD3D12)
+        {
+            std::string cache = g_rendererCacheDir.empty() ? std::string("shadercache") : g_rendererCacheDir;
+            d3d12::Init(s_window, cache);
+        }
+        return true;
 #else
         return true;
 #endif
@@ -108,6 +130,7 @@ namespace wolf
     void RendererShutdown()
     {
 #ifdef _WIN32
+        d3d12::Shutdown();
         if (s_window) DestroyWindow(s_window);
 #endif
     }
@@ -120,6 +143,9 @@ namespace wolf
     void RendererLoadShader(uint32_t type, uint32_t address, uint32_t sizeDwords, const uint32_t* immediate)
     {
         s_shaderLoads++;
+#ifdef _WIN32
+        d3d12::LoadShaderD3D(type, address, sizeDwords, immediate);
+#endif
         if (!g_dumpShaders || sizeDwords == 0 || sizeDwords > 0x4000) return;
         // big-endian dwords, exactly as the GPU sees them
         std::vector<uint32_t> words(sizeDwords);
@@ -142,12 +168,24 @@ namespace wolf
         fclose(f);
     }
 
-    void RendererDraw(uint32_t, const uint32_t*, uint32_t) {}
+    void RendererDraw(uint32_t opcode, const uint32_t* packet, uint32_t count)
+    {
+#ifdef _WIN32
+        d3d12::DrawD3D(opcode, packet, count);
+#else
+        (void)opcode; (void)packet; (void)count;
+#endif
+    }
 
-    void RendererPresent(uint32_t, uint32_t width, uint32_t height)
+    void RendererPresent(uint32_t frontbuffer, uint32_t width, uint32_t height)
     {
         if (width) s_lastWidth = width;
         if (height) s_lastHeight = height;
+#ifdef _WIN32
+        d3d12::PresentD3D(frontbuffer);
+#else
+        (void)frontbuffer;
+#endif
     }
 
     bool RendererPumpMessages()
@@ -163,7 +201,7 @@ namespace wolf
             DispatchMessageW(&msg);
         }
         auto now = std::chrono::steady_clock::now();
-        if (s_window && now - lastRepaint > std::chrono::milliseconds(500))
+        if (s_window && !d3d12::IsActive() && now - lastRepaint > std::chrono::milliseconds(500))
         {
             lastRepaint = now;
             InvalidateRect(s_window, nullptr, FALSE);

@@ -21,6 +21,8 @@ namespace wolf
     std::string g_commandLineExtra;
     extern bool g_dumpShaders;
     extern std::string g_shaderDumpDir;
+    extern std::string g_rendererCacheDir;
+    extern bool g_disableD3D12;
     bool LoadExecutable(const std::string& path);
     void CrashHandlerInstall();
     void KernelStartClock();
@@ -75,6 +77,7 @@ int main(int argc, char** argv)
         else if (a == "--headless") headless = true;
         else if (a == "--trace") g_logLevel = LogLevel::Trace;
         else if (a == "--dump-shaders") g_dumpShaders = true;
+        else if (a == "--no-d3d12") g_disableD3D12 = true;
         else if (a == "--args" && i + 1 < argc) g_commandLineExtra = argv[++i];
     }
 
@@ -99,6 +102,7 @@ int main(int argc, char** argv)
     if (dataDir.empty()) dataDir = ToUtf8(fs::u8path(exeDir) / "wolfdata");
 
     g_shaderDumpDir = ToUtf8(fs::u8path(dataDir) / "shaders");
+    g_rendererCacheDir = ToUtf8(fs::u8path(dataDir) / "shadercache");
     if (!MemoryInit()) return 1;
     InputInit();
     FileSystemInit(gameDir, dataDir);
