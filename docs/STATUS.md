@@ -65,6 +65,9 @@ _Letzte Aktualisierung: 03.12.2026, 23:15_
   im Vsync-Thread gesetzt; ohne 0x1951 läuft die Vblank-Verarbeitung im D3D-Interrupt-Handler nie.
 - `VdSwap`: Breite/Höhe kommen als Werte (Stack 0x54/0x5C), nicht als Zeiger.
 - Das Spiel liest seine Kommandozeile aus `devkit:\Tungsten\cmdline.txt` → `--args` schreibt dort hinein.
+- XEX-Basic-Compression: die Blöcke ergeben 0x1828000 Bytes, das Image ist 0x1830000 groß → Puffer auf
+  volle Größe anlegen (sonst Absturz unter Windows direkt nach „Loaded …Tungsten.xex“). Für weitere
+  Speicherfehler: Linux-Build mit `-DWOLF_ASAN=ON` (nur Laufzeit instrumentiert), 100-s-Lauf war sauber.
 - Gelesene Pfade beim Start: `DEVKIT:\Tungsten\cmdline.txt`, `DEVKIT:\ZION-SAVES\base\*` (Overrides), dann `GAME:\base\*`.
 
 ## Windows-EXE im Container bauen (für Marco, nicht öffentlich)
