@@ -44,7 +44,10 @@ namespace wolf
         if (s_file)
         {
             fprintf(s_file, "[%9.3f %s] %s\n", t, tags[int(level)], buffer);
-            if (level >= LogLevel::Warn) fflush(s_file);
+            // flush warnings at once and everything else at least twice a second, so a log copied
+            // from a running or killed process is complete
+            static double lastFlush = 0;
+            if (level >= LogLevel::Warn || t - lastFlush > 0.5) { fflush(s_file); lastFlush = t; }
         }
         LogEntry e;
         e.sequence = ++s_sequence;

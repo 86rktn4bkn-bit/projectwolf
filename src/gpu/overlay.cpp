@@ -45,7 +45,10 @@ namespace wolf::overlay
 {
     namespace
     {
-        std::mutex s_lock;
+        // Recursive: ImGui's Win32 handler calls ReleaseCapture() on mouse-up, which sends
+        // WM_CAPTURECHANGED straight back into our window procedure on the same thread. With a
+        // plain mutex that re-entry deadlocked the main thread (overlay click froze the game).
+        std::recursive_mutex s_lock;
         std::atomic<bool> s_active{ false };
         std::atomic<bool> s_visible{ false };
 

@@ -1,4 +1,5 @@
 // xam.xex: users, input, content (saves), UI, notifications, tasks and networking stubs.
+#include <unordered_map>
 #include "kernel.h"
 #include "../core/platform.h"
 #include "../input/input.h"
@@ -288,6 +289,8 @@ WOLF_IMPORT(XamInputGetKeystrokeEx)
     // (user_index_ptr, flags, X_INPUT_KEYSTROKE*)
     Keystroke k;
     if (!InputPopKeystroke(k)) RET(ERROR_EMPTY);
+    static const bool trace = getenv("WOLF_TRACE_KEYS") != nullptr;
+    if (trace) LOGI("Keystroke -> game: vk %02X char %04X flags %02X", k.virtualKey, k.unicode, k.flags);
     uint32_t out = ARG_U32(5);
     Store16(out + 0, k.virtualKey);
     Store16(out + 2, k.unicode);
@@ -547,19 +550,109 @@ WOLF_IMPORT(NetDll_XNetDnsRelease) { RET(0); }
 WOLF_IMPORT(NetDll_XNetQosListen) { RET(10065); }
 WOLF_IMPORT(NetDll_XNetQosLookup) { RET(10065); }
 WOLF_IMPORT(NetDll_XNetQosRelease) { RET(0); }
-WOLF_IMPORT(NetDll_socket) { s_wsaError = 10050; RET(0xFFFFFFFF); }
-WOLF_IMPORT(NetDll_closesocket) { RET(0); }
-WOLF_IMPORT(NetDll_ioctlsocket) { RET(0xFFFFFFFF); }
-WOLF_IMPORT(NetDll_setsockopt) { RET(0xFFFFFFFF); }
-WOLF_IMPORT(NetDll_getsockname) { RET(0xFFFFFFFF); }
-WOLF_IMPORT(NetDll_bind) { RET(0xFFFFFFFF); }
-WOLF_IMPORT(NetDll_connect) { RET(0xFFFFFFFF); }
-WOLF_IMPORT(NetDll_listen) { RET(0xFFFFFFFF); }
-WOLF_IMPORT(NetDll_accept) { RET(0xFFFFFFFF); }
-WOLF_IMPORT(NetDll_select) { RET(0); }
-WOLF_IMPORT(NetDll_recv) { RET(0xFFFFFFFF); }
-WOLF_IMPORT(NetDll_recvfrom) { RET(0xFFFFFFFF); }
-WOLF_IMPORT(NetDll_send) { RET(0xFFFFFFFF); }
-WOLF_IMPORT(NetDll_sendto) { RET(0xFFFFFFFF); }
-WOLF_IMPORT(NetDll_inet_addr) { RET(0xFFFFFFFF); }
+// "Null network": sockets can be created and bound so the engine stops retrying every frame
+// (it used to fill the console with "UDP_OpenSocket: socket: WSAENETDOWN"), but nothing is ever
+// received and TCP connections are refused. All NetDll functions take the caller type first.
+namespace
+{
+    constexpr uint32_t kWsaWouldBlock = 10035, kWsaConnRefused = 10061, kWsaNotSock = 10038;
+    struct FakeSocket { uint32_t type = 0; uint16_t port = 0; };
+    std::mutex s_socketLock;
+    std::unordered_map<uint32_t, FakeSocket> s_sockets;
+    uint32_t s_nextSocket = 0x100;
+
+    bool FindSocket(uint32_t s, FakeSocket& out)
+    {
+        std::lock_guard lock(s_socketLock);
+        auto it = s_sockets.find(s);
+        if (it == s_sockets.end()) return false;
+        out = it->second;
+        return true;
+    }
+}
+
+WOLF_IMPORT(NetDll_socket)
+{
+    // (caller, af, type, protocol)
+    std::lock_guard lock(s_socketLock);
+    uint32_t s = s_nextSocket++;
+    s_sockets[s] = FakeSocket{ ARG_U32(5), 0 };
+    s_wsaError = 0;
+    RET(s);
+}
+WOLF_IMPORT(NetDll_closesocket)
+{
+    std::lock_guard lock(s_socketLock);
+    s_sockets.erase(ARG_U32(4));
+    RET(0);
+}
+WOLF_IMPORT(NetDll_ioctlsocket) { RET(0); }
+WOLF_IMPORT(NetDll_setsockopt) { RET(0); }
+WOLF_IMPORT(NetDll_getsockopt) { RET(0); }
+WOLF_IMPORT(NetDll_shutdown) { RET(0); }
+WOLF_IMPORT(NetDll_bind)
+{
+    // (caller, s, sockaddr*, namelen): remember the port for getsockname
+    uint32_t addr = ARG_U32(5);
+    std::lock_guard lock(s_socketLock);
+    auto it = s_sockets.find(ARG_U32(4));
+    if (it == s_sockets.end()) { s_wsaError = kWsaNotSock; RET(0xFFFFFFFF); }
+    if (addr) it->second.port = Load16(addr + 2);
+    RET(0);
+}
+WOLF_IMPORT(NetDll_getsockname)
+{
+    // (caller, s, sockaddr*, int* namelen): AF_INET 127.0.0.1
+    FakeSocket f;
+    if (!FindSocket(ARG_U32(4), f)) { s_wsaError = kWsaNotSock; RET(0xFFFFFFFF); }
+    uint32_t addr = ARG_U32(5);
+    if (addr)
+    {
+        memset(Host(addr), 0, 16);
+        Store16(addr, 2);
+        Store16(addr + 2, f.port);
+        Store32(addr + 4, 0x7F000001);
+    }
+    if (ARG_U32(6)) Store32(ARG_U32(6), 16);
+    RET(0);
+}
+WOLF_IMPORT(NetDll_connect)
+{
+    FakeSocket f;
+    if (!FindSocket(ARG_U32(4), f)) { s_wsaError = kWsaNotSock; RET(0xFFFFFFFF); }
+    if (f.type == 2) RET(0);            // UDP: just sets the default destination
+    s_wsaError = kWsaConnRefused;       // TCP: nobody is listening
+    RET(0xFFFFFFFF);
+}
+WOLF_IMPORT(NetDll_listen) { RET(0); }
+WOLF_IMPORT(NetDll_accept) { s_wsaError = kWsaWouldBlock; RET(0xFFFFFFFF); }
+WOLF_IMPORT(NetDll_select)
+{
+    // (caller, nfds, readfds, writefds, exceptfds, timeout): nothing is ever ready
+    for (uint32_t set : { ARG_U32(5), ARG_U32(6), ARG_U32(7) })
+        if (set) Store32(set, 0);
+    RET(0);
+}
+WOLF_IMPORT(NetDll_recv) { s_wsaError = kWsaWouldBlock; RET(0xFFFFFFFF); }
+WOLF_IMPORT(NetDll_recvfrom) { s_wsaError = kWsaWouldBlock; RET(0xFFFFFFFF); }
+WOLF_IMPORT(NetDll_send) { RET(ARG_U32(6)); }      // (caller, s, buf, len, flags): pretend it was sent
+WOLF_IMPORT(NetDll_sendto) { RET(ARG_U32(6)); }    // (caller, s, buf, len, flags, to, tolen)
+WOLF_IMPORT(NetDll_inet_addr)
+{
+    // (caller, const char*): dotted IPv4 in network byte order (big-endian = as written)
+    uint32_t p = ARG_U32(4);
+    if (!p) RET(0xFFFFFFFF);
+    const char* sz = reinterpret_cast<const char*>(Host(p));
+    uint32_t parts[4] = {}, n = 0, value = 0;
+    bool digit = false;
+    for (size_t i = 0; i < 64; i++)
+    {
+        char c = sz[i];
+        if (c >= '0' && c <= '9') { value = value * 10 + uint32_t(c - '0'); digit = true; if (value > 255) RET(0xFFFFFFFF); continue; }
+        if ((c == '.' || c == 0) && digit && n < 4) { parts[n++] = value; value = 0; digit = false; if (c == 0) break; continue; }
+        RET(0xFFFFFFFF);
+    }
+    if (n != 4) RET(0xFFFFFFFF);
+    RET((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]);
+}
 WOLF_IMPORT(NetDll___WSAFDIsSet) { RET(0); }

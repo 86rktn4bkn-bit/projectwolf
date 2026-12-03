@@ -132,6 +132,7 @@ namespace wolf::d3d12
 
             std::vector<ComPtr<ID3D12Resource>> graveyard[kFrames];
             std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> freeViews;
+            std::vector<std::pair<uint32_t, uint32_t>> uploadedRanges;   // shared memory copied this frame
             ComPtr<ID3D12RootSignature> blitRoot;
             ComPtr<ID3D12PipelineState> blitPso;
 
@@ -257,6 +258,7 @@ namespace wolf::d3d12
             s->list->SetGraphicsRootSignature(s->root.Get());
             s->graveyard[s->frame].clear();
             s->uploadCursor = 0;
+            s->uploadedRanges.clear();
             s->viewCursor = s->frame * kViewDescriptorsPerFrame;
             s->samplerCursor = s->frame * kSamplerTables * 32;
             s->samplerTables.clear();
@@ -775,6 +777,17 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
         {
             physical &= 0x1FFFFFFF;
             if (!size || uint64_t(physical) + size > kSharedSize) return;
+            // vertex buffers are often shared by many draws: copy each range once per frame
+            for (auto& r : s->uploadedRanges)
+                if (physical >= r.first && uint64_t(physical) + size <= uint64_t(r.first) + r.second) return;
+            if (size > (32u << 20))
+            {
+                static bool warned = false;
+                if (!warned) LOGW("D3D12: vertex fetch of %u MB at %08X clamped to 32 MB", size >> 20, physical);
+                warned = true;
+                size = 32u << 20;
+            }
+            s->uploadedRanges.push_back({ physical, size });
             uint64_t off;
             uint8_t* p = UploadAlloc(size, 4, off);
             if (!p) return;

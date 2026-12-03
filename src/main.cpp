@@ -134,12 +134,29 @@ int main(int argc, char** argv)
     LOGI("Starting title at %08X", g_module.entryPoint);
     ThreadsSetMainEntry(g_module.entryPoint, std::max<uint32_t>(g_module.defaultStackSize, 0x100000));
 
+    // Test hook: WOLF_AUTOCMD="<seconds>:<console command>" types the command into the game
+    // console after the given time (used to test the console path without a keyboard).
+    std::string autoCmd;
+    double autoCmdAt = 0;
+    if (const char* ac = getenv("WOLF_AUTOCMD"))
+    {
+        std::string v = ac;
+        size_t colon = v.find(':');
+        if (colon != std::string::npos) { autoCmdAt = atof(v.substr(0, colon).c_str()); autoCmd = v.substr(colon + 1); }
+    }
+    auto started = std::chrono::steady_clock::now();
     while (!g_exitRequested)
     {
         if (!RendererPumpMessages())
         {
             LOGI("Window closed");
             break;
+        }
+        if (!autoCmd.empty() && std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() >= autoCmdAt)
+        {
+            LOGI("WOLF_AUTOCMD: %s", autoCmd.c_str());
+            InputSendConsoleCommand(autoCmd);
+            autoCmd.clear();
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
