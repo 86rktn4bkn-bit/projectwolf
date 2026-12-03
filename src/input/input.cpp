@@ -21,6 +21,7 @@ namespace wolf
     static std::mutex s_keyLock;
     static std::deque<Keystroke> s_keys;
     static bool s_keyDown[256] = {};
+    static bool s_typing = false;   // console open: keyboard no longer drives the virtual gamepad
     static std::atomic<uint32_t> s_packet{ 0 };
     static std::atomic<bool> s_focused{ true };
 
@@ -40,6 +41,7 @@ namespace wolf
     {
         std::lock_guard lock(s_keyLock);
         if (vk < 256) s_keyDown[vk] = down;
+        if (down && !repeat && vk == 0xC0) s_typing = !s_typing;   // console key (VK_OEM_3)
         Keystroke k;
         k.virtualKey = vk;
         k.unicode = unicode;
@@ -61,7 +63,7 @@ namespace wolf
     {
         GamepadState s;
         std::lock_guard lock(s_keyLock);
-        if (!s_focused) return s;
+        if (!s_focused || s_typing) return s;
         auto k = [](int vk) { return s_keyDown[vk & 0xFF]; };
         // Movement on WASD, look on arrow keys, actions on the right hand.
         if (k('W')) s.thumbLY = 32767;

@@ -87,6 +87,8 @@ int main(int argc, char** argv)
 
     if (gameDir.empty()) gameDir = ReadIni(ini, "game_folder");
     if (g_commandLineExtra.empty()) g_commandLineExtra = ReadIni(ini, "engine_args");
+    // the developer console needs a keyboard and com_allowConsole
+    g_commandLineExtra = "+com_allowConsole 1" + (g_commandLineExtra.empty() ? std::string() : " " + g_commandLineExtra);
     if (!IsGameFolder(gameDir))
     {
         PlatformMessageBox("projectwolf", "Bitte waehle im naechsten Fenster den Ordner aus, in dem Tungsten.xex liegt.");

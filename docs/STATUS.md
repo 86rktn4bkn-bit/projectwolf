@@ -68,6 +68,12 @@ _Letzte Aktualisierung: 03.12.2026, 23:15_
 - XEX-Basic-Compression: die Blöcke ergeben 0x1828000 Bytes, das Image ist 0x1830000 groß → Puffer auf
   volle Größe anlegen (sonst Absturz unter Windows direkt nach „Loaded …Tungsten.xex“). Für weitere
   Speicherfehler: Linux-Build mit `-DWOLF_ASAN=ON` (nur Laufzeit instrumentiert), 100-s-Lauf war sauber.
+- Erster Windows-Test (04.12.2026): D3D12 läuft, 35–56 FPS, 0 übersprungene Draws, 11 Shader, 13 PSOs.
+- Dev-Menü (laut Hidden Palace): im Titelbild Back halten + Start (Tastatur: Tab halten + P), Warnung
+  „corrupt profile“ mit A (Enter) wegklicken; Level nur über das Dev-Menü starten (Neues Spiel → Titelbild).
+- Konsole: USB-Tastatur → bei uns Taste links neben 1 (Scancode 0x29 → VK_OEM_3 + '`'), `devGui 1`/`devGui 2`,
+  `devmap c03p3`. `+com_allowConsole 1` wird immer auf die Kommandozeile gesetzt. Während die Konsole offen ist
+  (Konsolentaste umschalten), steuert die Tastatur nicht das virtuelle Gamepad.
 - Gelesene Pfade beim Start: `DEVKIT:\Tungsten\cmdline.txt`, `DEVKIT:\ZION-SAVES\base\*` (Overrides), dann `GAME:\base\*`.
 
 ## Windows-EXE im Container bauen (für Marco, nicht öffentlich)

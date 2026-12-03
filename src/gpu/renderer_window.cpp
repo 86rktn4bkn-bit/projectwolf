@@ -56,16 +56,23 @@ namespace wolf
         case WM_KILLFOCUS: InputSetKeyboardFocus(false); return 0;
         case WM_KEYDOWN: case WM_SYSKEYDOWN:
         {
+            UINT scan = (lp >> 16) & 0xFF;
+            if (scan == 0x29)
+            {
+                // key left of "1" (^ on German, ` on US keyboards) always opens the id Tech console
+                InputOnKey(0xC0, '`', true, (lp >> 30) & 1);
+                return 0;
+            }
             BYTE state[256];
             GetKeyboardState(state);
             WCHAR ch[4] = {};
-            int n = ToUnicode(UINT(wp), (lp >> 16) & 0xFF, state, ch, 4, 0);
+            int n = ToUnicode(UINT(wp), scan, state, ch, 4, 4 /* do not change dead key state */);
             InputOnKey(uint16_t(wp), n == 1 ? uint16_t(ch[0]) : 0, true, (lp >> 30) & 1);
             if (msg == WM_SYSKEYDOWN && wp == VK_F4) break;
             return 0;
         }
         case WM_KEYUP: case WM_SYSKEYUP:
-            InputOnKey(uint16_t(wp), 0, false, false);
+            InputOnKey(((lp >> 16) & 0xFF) == 0x29 ? 0xC0 : uint16_t(wp), 0, false, false);
             return 0;
         case WM_PAINT:
         {
@@ -113,7 +120,7 @@ namespace wolf
         RegisterClassExW(&wc);
         RECT r{ 0, 0, 1280, 720 };
         AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-        s_window = CreateWindowExW(0, L"projectwolf", L"Wolfenstein (Feb 23 2013) - projectwolf", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        s_window = CreateWindowExW(0, L"projectwolf", L"Wolfenstein (Feb 23 2013) - projectwolf  |  Konsole: Taste ^ (links neben 1)  |  Dev-Menue: Tab halten + P", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                                    CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, wc.hInstance, nullptr);
         if (!s_window) return false;
         if (!g_disableD3D12)
