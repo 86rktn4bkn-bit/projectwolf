@@ -10,6 +10,10 @@
 #include <mutex>
 #include <string>
 #include <chrono>
+#include <set>
+#include <vector>
+#include <filesystem>
+#include "../core/guest.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -110,9 +114,32 @@ namespace wolf
 
     void RendererOnRegisterWrite(uint32_t, uint32_t) {}
 
-    void RendererLoadShader(uint32_t, uint32_t, uint32_t, const uint32_t*)
+    bool g_dumpShaders = false;
+    std::string g_shaderDumpDir;
+
+    void RendererLoadShader(uint32_t type, uint32_t address, uint32_t sizeDwords, const uint32_t* immediate)
     {
         s_shaderLoads++;
+        if (!g_dumpShaders || sizeDwords == 0 || sizeDwords > 0x4000) return;
+        // big-endian dwords, exactly as the GPU sees them
+        std::vector<uint32_t> words(sizeDwords);
+        for (uint32_t i = 0; i < sizeDwords; i++)
+            words[i] = immediate ? immediate[i] : Load32(address + i * 4);
+        uint64_t hash = 1469598103934665603ull;
+        for (uint32_t w : words) { hash ^= w; hash *= 1099511628211ull; }
+        static std::mutex lock;
+        static std::set<uint64_t> seen;
+        {
+            std::lock_guard g(lock);
+            if (!seen.insert(hash ^ type).second) return;
+        }
+        char name[64];
+        snprintf(name, sizeof(name), "%s_%016llX.bin", type == 1 ? "ps" : "vs", (unsigned long long)hash);
+        std::filesystem::create_directories(std::filesystem::u8path(g_shaderDumpDir));
+        FILE* f = fopen((g_shaderDumpDir + "/" + name).c_str(), "wb");
+        if (!f) return;
+        for (uint32_t w : words) { uint32_t be = __builtin_bswap32(w); fwrite(&be, 4, 1, f); }
+        fclose(f);
     }
 
     void RendererDraw(uint32_t, const uint32_t*, uint32_t) {}

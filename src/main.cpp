@@ -19,6 +19,8 @@ namespace fs = std::filesystem;
 namespace wolf
 {
     std::string g_commandLineExtra;
+    extern bool g_dumpShaders;
+    extern std::string g_shaderDumpDir;
     bool LoadExecutable(const std::string& path);
     void CrashHandlerInstall();
     void KernelStartClock();
@@ -72,6 +74,7 @@ int main(int argc, char** argv)
         else if (a == "--data" && i + 1 < argc) dataDir = argv[++i];
         else if (a == "--headless") headless = true;
         else if (a == "--trace") g_logLevel = LogLevel::Trace;
+        else if (a == "--dump-shaders") g_dumpShaders = true;
         else if (a == "--args" && i + 1 < argc) g_commandLineExtra = argv[++i];
     }
 
@@ -95,6 +98,7 @@ int main(int argc, char** argv)
     }
     if (dataDir.empty()) dataDir = ToUtf8(fs::u8path(exeDir) / "wolfdata");
 
+    g_shaderDumpDir = ToUtf8(fs::u8path(dataDir) / "shaders");
     if (!MemoryInit()) return 1;
     InputInit();
     FileSystemInit(gameDir, dataDir);
