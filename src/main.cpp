@@ -7,6 +7,7 @@
 #include "core/platform.h"
 #include "kernel/kernel.h"
 #include "gpu/renderer.h"
+#include "gpu/overlay.h"
 #include "input/input.h"
 
 #include <filesystem>
@@ -19,6 +20,7 @@ namespace fs = std::filesystem;
 namespace wolf
 {
     std::string g_commandLineExtra;
+    std::string g_gameDirectory;
     extern bool g_dumpShaders;
     extern std::string g_shaderDumpDir;
     extern std::string g_rendererCacheDir;
@@ -78,6 +80,7 @@ int main(int argc, char** argv)
         else if (a == "--trace") g_logLevel = LogLevel::Trace;
         else if (a == "--dump-shaders") g_dumpShaders = true;
         else if (a == "--no-d3d12") g_disableD3D12 = true;
+        else if (a == "--no-overlay") overlay::g_disabled = true;
         else if (a == "--args" && i + 1 < argc) g_commandLineExtra = argv[++i];
     }
 
@@ -88,7 +91,7 @@ int main(int argc, char** argv)
     if (gameDir.empty()) gameDir = ReadIni(ini, "game_folder");
     if (g_commandLineExtra.empty()) g_commandLineExtra = ReadIni(ini, "engine_args");
     // the developer console needs a keyboard and com_allowConsole
-    g_commandLineExtra = "+com_allowConsole 1" + (g_commandLineExtra.empty() ? std::string() : " " + g_commandLineExtra);
+    g_commandLineExtra = "+com_allowConsole 1 +logFile 2" + (g_commandLineExtra.empty() ? std::string() : " " + g_commandLineExtra);
     if (!IsGameFolder(gameDir))
     {
         PlatformMessageBox("projectwolf", "Bitte waehle im naechsten Fenster den Ordner aus, in dem Tungsten.xex liegt.");
@@ -105,6 +108,8 @@ int main(int argc, char** argv)
 
     g_shaderDumpDir = ToUtf8(fs::u8path(dataDir) / "shaders");
     g_rendererCacheDir = ToUtf8(fs::u8path(dataDir) / "shadercache");
+    g_gameDirectory = gameDir;
+    overlay::g_iniPath = ToUtf8(fs::u8path(dataDir) / "imgui.ini");
     if (!MemoryInit()) return 1;
     InputInit();
     FileSystemInit(gameDir, dataDir);

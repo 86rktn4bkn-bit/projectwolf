@@ -197,9 +197,9 @@ namespace wolf
         // ExLoadedCommandLine (char array)
         uint32_t cmd = var(0x1AE, 0x400);
         {
-            extern std::string g_commandLineExtra;
+            // engine arguments go to devkit:\Tungsten\cmdline.txt (see main.cpp); the game appends
+            // that file to this line, so adding them here as well would pass them twice
             std::string line = "\"default.xex\"";
-            if (!g_commandLineExtra.empty()) line += " " + g_commandLineExtra;
             memcpy(Host(cmd), line.c_str(), std::min<size_t>(line.size(), 0x3FF));
         }
         uint32_t img = var(0x1AF, 0x100);

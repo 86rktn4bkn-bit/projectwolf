@@ -26,6 +26,7 @@
 #include <windows.h>
 #include "renderer_d3d12.h"
 #endif
+#include "overlay.h"
 
 namespace wolf
 {
@@ -38,8 +39,47 @@ namespace wolf
 #ifdef _WIN32
     static HWND s_window = nullptr;
 
+    static uint16_t KeyModifiers()
+    {
+        uint16_t m = 0;
+        if (GetKeyState(VK_SHIFT) & 0x8000) m |= 0x08;
+        if (GetKeyState(VK_CONTROL) & 0x8000) m |= 0x10;
+        if (GetKeyState(VK_MENU) & 0x8000) m |= 0x20;
+        return m;
+    }
+
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
+        // our own hotkeys never reach the game
+        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYUP)
+        {
+            bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            bool repeat = (lp >> 30) & 1;
+            if (wp == VK_F1)
+            {
+                if (down && !repeat && overlay::IsActive())
+                {
+                    overlay::Toggle();
+                    InputSetBlocked(overlay::IsVisible());
+                }
+                return 0;
+            }
+            if (wp == VK_F5)
+            {
+                if (down && !repeat)
+                {
+                    std::string map = overlay::GetQuickMap();
+                    LOGI("F5: devmap %s", map.c_str());
+                    InputSendConsoleCommand("devmap " + map);
+                }
+                return 0;
+            }
+        }
+        {
+            LRESULT result = 0;
+            if (overlay::HandleWindowMessage(hwnd, msg, wp, lp, result)) return result;
+        }
+
         switch (msg)
         {
         case WM_ERASEBKGND:
@@ -67,7 +107,7 @@ namespace wolf
             GetKeyboardState(state);
             WCHAR ch[4] = {};
             int n = ToUnicode(UINT(wp), scan, state, ch, 4, 4 /* do not change dead key state */);
-            InputOnKey(uint16_t(wp), n == 1 ? uint16_t(ch[0]) : 0, true, (lp >> 30) & 1);
+            InputOnKey(uint16_t(wp), n == 1 ? uint16_t(ch[0]) : 0, true, (lp >> 30) & 1, KeyModifiers());
             if (msg == WM_SYSKEYDOWN && wp == VK_F4) break;
             return 0;
         }
@@ -120,7 +160,7 @@ namespace wolf
         RegisterClassExW(&wc);
         RECT r{ 0, 0, 1280, 720 };
         AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-        s_window = CreateWindowExW(0, L"projectwolf", L"Wolfenstein (Feb 23 2013) - projectwolf  |  Konsole: Taste ^ (links neben 1)  |  Dev-Menue: Tab halten + P", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        s_window = CreateWindowExW(0, L"projectwolf", L"Wolfenstein (Feb 23 2013) - projectwolf  |  F1 Overlay  |  ^ Konsole  |  Tab+P Dev-Menue  |  Pfeiltasten Steuerkreuz", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                                    CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, wc.hInstance, nullptr);
         if (!s_window) return false;
         if (!g_disableD3D12)

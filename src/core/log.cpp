@@ -3,6 +3,7 @@
 #include <mutex>
 #include <chrono>
 #include <filesystem>
+#include <deque>
 
 namespace wolf
 {
@@ -12,6 +13,9 @@ namespace wolf
     static FILE* s_file = nullptr;
     static std::mutex s_mutex;
     static auto s_start = std::chrono::steady_clock::now();
+    static std::deque<LogEntry> s_recent;
+    static uint64_t s_sequence = 0;
+    constexpr size_t kRecentLines = 4000;
 
     void LogInit(const std::string& path)
     {
@@ -42,6 +46,57 @@ namespace wolf
             fprintf(s_file, "[%9.3f %s] %s\n", t, tags[int(level)], buffer);
             if (level >= LogLevel::Warn) fflush(s_file);
         }
+        LogEntry e;
+        e.sequence = ++s_sequence;
+        e.time = t;
+        e.level = level;
+        e.text = buffer;
+        s_recent.push_back(std::move(e));
+        if (s_recent.size() > kRecentLines) s_recent.pop_front();
+    }
+
+    void LogGameConsole(const char* data, size_t length)
+    {
+        static std::mutex lock;
+        static std::string pending, last;
+        static uint32_t repeats = 0;
+        std::lock_guard guard(lock);
+        for (size_t i = 0; i < length; i++)
+        {
+            char c = data[i];
+            if (c == '\r') continue;
+            if (c != '\n') { if (pending.size() < 2000) pending += c; continue; }
+            // strip id Tech colour codes (^1, ^7 ...)
+            std::string line;
+            for (size_t j = 0; j < pending.size(); j++)
+            {
+                if (pending[j] == '^' && j + 1 < pending.size() && pending[j + 1] >= '0' && pending[j + 1] <= '9') { j++; continue; }
+                line += pending[j];
+            }
+            pending.clear();
+            if (line == last) { repeats++; continue; }
+            if (repeats) LogWrite(LogLevel::Info, "%s(letzte Zeile %u-mal wiederholt)", kGameConsolePrefix, repeats);
+            repeats = 0;
+            last = line;
+            bool warning = line.find("WARNING") != std::string::npos || line.find("Warning") != std::string::npos;
+            bool error = line.find("ERROR") != std::string::npos || line.find("Error") != std::string::npos;
+            LogWrite(error ? LogLevel::Error : warning ? LogLevel::Warn : LogLevel::Info, "%s%s", kGameConsolePrefix, line.c_str());
+        }
+    }
+
+    uint64_t LogCopySince(uint64_t afterSequence, std::vector<LogEntry>& out)
+    {
+        std::lock_guard lock(s_mutex);
+        for (auto it = s_recent.rbegin(); it != s_recent.rend(); ++it)
+        {
+            if (it->sequence <= afterSequence)
+            {
+                out.insert(out.end(), it.base(), s_recent.end());
+                return s_sequence;
+            }
+        }
+        out.insert(out.end(), s_recent.begin(), s_recent.end());
+        return s_sequence;
     }
 
     void LogFlush()

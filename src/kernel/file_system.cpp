@@ -231,6 +231,7 @@ namespace wolf
         std::vector<fs::directory_entry> entries;
         size_t enumIndex = 0;
         bool enumerated = false;
+        bool consoleLog = false;   // qconsole.log: mirrored into our log
     };
 
     // fopen with UTF-8 paths on every platform
@@ -347,6 +348,11 @@ namespace wolf
         auto* f = new KFile();
         f->guestPath = name;
         f->hostPath = host;
+        {
+            std::string lower = name;
+            for (auto& c : lower) c = char(tolower((unsigned char)c));
+            f->consoleLog = lower.size() >= 12 && lower.compare(lower.size() - 12, 12, "qconsole.log") == 0;
+        }
         f->directory = isDir;
         f->writable = writable;
         if (!isDir)
@@ -494,6 +500,7 @@ WOLF_IMPORT(NtWriteFile)
         fflush(f->fp);
         f->position += put;
     }
+    if (f->consoleLog) LogGameConsole(reinterpret_cast<const char*>(Host(buffer)), length);
     FinishIo(ARG_U32(7), STATUS_SUCCESS, uint32_t(put), ARG_U32(4));
     QueueApc(ARG_U32(5), ARG_U32(6), ARG_U32(7));
     RET(STATUS_SUCCESS);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 namespace wolf
 {
@@ -34,7 +35,13 @@ namespace wolf
     void InputSetVibration(uint32_t user, uint16_t left, uint16_t right);
 
     // keyboard (fed by the window)
-    void InputOnKey(uint16_t virtualKey, uint16_t unicode, bool down, bool repeat);
+    // modifiers: XINPUT_KEYSTROKE flag bits (0x08 shift, 0x10 ctrl, 0x20 alt)
+    void InputOnKey(uint16_t virtualKey, uint16_t unicode, bool down, bool repeat, uint16_t modifiers = 0);
     bool InputPopKeystroke(Keystroke& out);
     void InputSetKeyboardFocus(bool focused);
+
+    // Debug overlay: while blocked, keyboard and mouse belong to the overlay (gamepads still reach the game).
+    void InputSetBlocked(bool blocked);
+    // Types a command into the game's developer console (opens it with the console key if needed).
+    void InputSendConsoleCommand(const std::string& command);
 }

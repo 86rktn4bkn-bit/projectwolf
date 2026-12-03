@@ -13,6 +13,7 @@
 #include "xenos_regs.h"
 #include "xenos_shader.h"
 #include "texture_convert.h"
+#include "overlay.h"
 #include "../core/log.h"
 #include "../core/guest.h"
 #include "../core/memory.h"
@@ -52,7 +53,8 @@ namespace wolf::d3d12
         constexpr uint64_t kUploadSize = 96ull << 20;
         constexpr uint64_t kSharedSize = 512ull << 20;
         constexpr uint32_t kTableSize = 97;
-        constexpr uint32_t kCpuViews = 262144;         // t0 shared memory, t1-32 2D, t33-64 3D, t65-96 cube
+        constexpr uint32_t kCpuViews = 262144;
+        constexpr uint32_t kOverlayDescriptors = 64;  // behind the per-frame regions of the shader visible heap         // t0 shared memory, t1-32 2D, t33-64 3D, t65-96 cube
 
         struct float4 { float x, y, z, w; };
 
@@ -136,7 +138,13 @@ namespace wolf::d3d12
             pD3DCompile compile = nullptr;
             HRESULT (WINAPI* createBlob)(SIZE_T, ID3DBlob**) = nullptr;
             std::string cacheDir;
-            uint64_t draws = 0, skipped = 0;
+            uint64_t draws = 0, skipped = 0, resolves = 0;
+            uint32_t frameDraws = 0, frameSkipped = 0, frameResolves = 0;
+            uint64_t lastPresentTicks = 0;
+            uint32_t bbWidth = 1280, bbHeight = 720;
+            ComPtr<IDXGIAdapter3> adapter;
+            ComPtr<ID3D12InfoQueue> infoQueue;
+            Stats stats;
         };
 
         State* s = nullptr;
@@ -272,6 +280,7 @@ namespace wolf::d3d12
                 if (!data.empty() && s->createBlob && SUCCEEDED(s->createBlob(data.size(), &blob)))
                 {
                     memcpy(blob->GetBufferPointer(), data.data(), data.size());
+                    s->stats.cacheHits++;
                     return blob;
                 }
             }
@@ -282,10 +291,12 @@ namespace wolf::d3d12
             if (FAILED(hr))
             {
                 LOGE("Shader compile failed (%s): %s", target, errors ? (const char*)errors->GetBufferPointer() : "?");
+                s->stats.compileFailures++;
                 std::ofstream dbg(std::filesystem::u8path(s->cacheDir) / (std::string(name) + ".failed.hlsl"));
                 dbg << hlsl;
                 return nullptr;
             }
+            s->stats.compiled++;
             std::filesystem::create_directories(std::filesystem::u8path(s->cacheDir), ec);
             std::ofstream f(cached, std::ios::binary);
             f.write((const char*)blob->GetBufferPointer(), std::streamsize(blob->GetBufferSize()));
@@ -606,8 +617,8 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
                                     DXGI_FORMAT* rtFormats, uint32_t rtCount, bool depth)
         {
             uint32_t blend[4] = { Reg(RB_BLENDCONTROL0), Reg(RB_BLENDCONTROL1), Reg(RB_BLENDCONTROL2), Reg(RB_BLENDCONTROL3) };
-            uint32_t state[8] = { Reg(RB_DEPTHCONTROL), Reg(RB_COLOR_MASK), Reg(PA_SU_SC_MODE_CNTL), Reg(RB_STENCILREFMASK) & 0xFFFF00,
-                                  uint32_t(topo), rtCount, depth, rectList };
+            uint32_t state[9] = { Reg(RB_DEPTHCONTROL), Reg(RB_COLOR_MASK), Reg(PA_SU_SC_MODE_CNTL), Reg(RB_STENCILREFMASK) & 0xFFFF00,
+                                  uint32_t(topo), rtCount, depth, rectList, s->stats.options.wireframe ? 1u : 0u };
             uint64_t key = Hash(blend, sizeof(blend), Hash(state, sizeof(state), Hash(rtFormats, sizeof(DXGI_FORMAT) * rtCount)));
             key ^= Hash(&s->activeVs, 8) ^ (Hash(&s->activePs, 8) << 1);
             auto it = s->psos.find(key);
@@ -649,7 +660,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             d.SampleMask = UINT_MAX;
 
             uint32_t mode = Reg(PA_SU_SC_MODE_CNTL);
-            d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+            d.RasterizerState.FillMode = s->stats.options.wireframe ? D3D12_FILL_MODE_WIREFRAME : D3D12_FILL_MODE_SOLID;
             bool cullFront = mode & 1, cullBack = mode & 2;
             d.RasterizerState.CullMode = rectList ? D3D12_CULL_MODE_NONE : cullFront ? D3D12_CULL_MODE_FRONT : cullBack ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE;
             d.RasterizerState.FrontCounterClockwise = (mode & 4) ? TRUE : FALSE;
@@ -674,6 +685,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             if (FAILED(s->device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso))))
             {
                 LOGW("D3D12: pipeline creation failed");
+                s->stats.psosFailed++;
                 s->psos[key] = nullptr;
                 return nullptr;
             }
@@ -685,6 +697,8 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
 
         void Resolve()
         {
+            s->resolves++;
+            s->frameResolves++;
             uint32_t copyControl = Reg(RB_COPY_CONTROL);
             uint32_t src = copyControl & 7;
             uint32_t surface = Reg(RB_SURFACE_INFO);
@@ -796,7 +810,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             if (mode == 0 || numIndices == 0) return;     // kIgnore
 
             auto vsIt = s->shaders.find(s->activeVs), psIt = s->shaders.find(s->activePs);
-            if (vsIt == s->shaders.end() || psIt == s->shaders.end() || !vsIt->second.ok || !psIt->second.ok) { s->skipped++; return; }
+            if (vsIt == s->shaders.end() || psIt == s->shaders.end() || !vsIt->second.ok || !psIt->second.ok) { { s->skipped++; s->frameSkipped++; } return; }
             Shader& vs = vsIt->second;
             Shader& ps = psIt->second;
 
@@ -840,7 +854,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             case kLineStrip: topology = D3D_PRIMITIVE_TOPOLOGY_LINESTRIP; topoType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE; break;
             case kTriangleStrip: topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP; break;
             case kTriangleList: case kRectangleList: case kTriangleFan: case kQuadList: break;
-            default: s->skipped++; return;
+            default: { s->skipped++; s->frameSkipped++; } return;
             }
 
             std::vector<uint32_t> indices;
@@ -929,7 +943,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
                     samplerSlots |= 1u << tf.slot;
                 }
             }
-            if (s->viewCursor + kTableSize > (s->frame + 1) * kViewDescriptorsPerFrame) { s->skipped++; return; }
+            if (s->viewCursor + kTableSize > (s->frame + 1) * kViewDescriptorsPerFrame) { { s->skipped++; s->frameSkipped++; } return; }
             D3D12_CPU_DESCRIPTOR_HANDLE dst = s->viewHeap->GetCPUDescriptorHandleForHeapStart();
             dst.ptr += size_t(s->viewCursor) * s->viewSize;
             D3D12_GPU_DESCRIPTOR_HANDLE gpuTable = s->viewHeap->GetGPUDescriptorHandleForHeapStart();
@@ -1012,7 +1026,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             vp.MinDepth = std::clamp(zo, 0.0f, 1.0f);
             vp.MaxDepth = std::clamp(zo + zs, 0.0f, 1.0f);
             if (vp.MaxDepth < vp.MinDepth) std::swap(vp.MinDepth, vp.MaxDepth);
-            if (vp.Width < 1 || vp.Height < 1) { s->skipped++; return; }
+            if (vp.Width < 1 || vp.Height < 1) { { s->skipped++; s->frameSkipped++; } return; }
             sys.flags[0] = Reg(VGT_INDX_OFFSET);
             uint32_t misc = Reg(SQ_CONTEXT_MISC);
             sys.flags[1] = (misc & 0x100) ? ((misc >> 8) & 0xFF) : 0xFFFFFFFF;   // param_gen_pos
@@ -1023,11 +1037,11 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             if (sc.right <= sc.left || sc.bottom <= sc.top) sc = { 0, 0, LONG(rtW), LONG(rtH) };
 
             ID3D12PipelineState* pso = GetPso(vs, ps, rectList, rectList ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE : topoType, formats, rtCount, ds != nullptr);
-            if (!pso) { s->skipped++; return; }
+            if (!pso) { { s->skipped++; s->frameSkipped++; } return; }
 
             D3D12_GPU_VIRTUAL_ADDRESS cb[5] = { UploadData(vsConsts, sizeof(vsConsts)), UploadData(psConsts, sizeof(psConsts)),
                                                 UploadData(boolLoop, sizeof(boolLoop)), UploadData(fetch, sizeof(fetch)), UploadData(&sys, sizeof(sys)) };
-            for (auto a : cb) if (!a) { s->skipped++; return; }
+            for (auto a : cb) if (!a) { { s->skipped++; s->frameSkipped++; } return; }
             s->list->SetPipelineState(pso);
             s->list->SetGraphicsRootSignature(s->root.Get());
             for (UINT i = 0; i < 5; i++) s->list->SetGraphicsRootConstantBufferView(i, cb[i]);
@@ -1052,6 +1066,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             else
                 s->list->DrawInstanced(numIndices, 1, 0, 0);
             s->draws++;
+            s->frameDraws++;
         }
 
         // Closes and executes the current command list; the next draw starts a new one.
@@ -1089,9 +1104,99 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             }
         }
 
+        void CreateBackbufferViews()
+        {
+            for (uint32_t i = 0; i < 2; i++)
+            {
+                s->swapchain->GetBuffer(i, IID_PPV_ARGS(&s->backbuffers[i]));
+                D3D12_CPU_DESCRIPTOR_HANDLE h = s->rtvHeap->GetCPUDescriptorHandleForHeapStart();
+                h.ptr += size_t(i) * s->rtvSize;
+                s->device->CreateRenderTargetView(s->backbuffers[i].Get(), nullptr, h);
+            }
+        }
+
+        // The back buffer follows the window size, so the picture and the overlay are never stretched.
+        void ResizeIfNeeded()
+        {
+            RECT rc{};
+            if (!GetClientRect(s->hwnd, &rc)) return;
+            uint32_t w = uint32_t(rc.right - rc.left), h = uint32_t(rc.bottom - rc.top);
+            if (w < 16 || h < 16 || (w == s->bbWidth && h == s->bbHeight)) return;
+            WaitIdle();
+            for (auto& b : s->backbuffers) b.Reset();
+            HRESULT hr = s->swapchain->ResizeBuffers(2, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+            if (FAILED(hr)) LOGW("D3D12: ResizeBuffers %ux%u failed (0x%08X)", w, h, unsigned(hr));
+            else { s->bbWidth = w; s->bbHeight = h; }
+            CreateBackbufferViews();
+        }
+
+        void CollectDebugMessages()
+        {
+            if (!s->infoQueue) return;
+            UINT64 n = s->infoQueue->GetNumStoredMessages();
+            for (UINT64 i = 0; i < n && i < 64; i++)
+            {
+                SIZE_T size = 0;
+                s->infoQueue->GetMessage(i, nullptr, &size);
+                std::vector<uint8_t> buffer(size);
+                auto* m = reinterpret_cast<D3D12_MESSAGE*>(buffer.data());
+                if (FAILED(s->infoQueue->GetMessage(i, m, &size))) continue;
+                std::string text(m->pDescription, m->DescriptionByteLength ? m->DescriptionByteLength - 1 : 0);
+                if (m->Severity <= D3D12_MESSAGE_SEVERITY_ERROR) LOGW("D3D12 debug: %s", text.c_str());
+                s->stats.debugMessages.push_back(std::move(text));
+                if (s->stats.debugMessages.size() > 300) s->stats.debugMessages.erase(s->stats.debugMessages.begin());
+            }
+            s->infoQueue->ClearStoredMessages();
+        }
+
+        void UpdateStats()
+        {
+            Stats& st = s->stats;
+            LARGE_INTEGER now, freq;
+            QueryPerformanceCounter(&now);
+            QueryPerformanceFrequency(&freq);
+            if (s->lastPresentTicks)
+            {
+                st.frameMs[st.historyPos] = float(double(now.QuadPart - s->lastPresentTicks) * 1000.0 / double(freq.QuadPart));
+                st.historyPos = (st.historyPos + 1) % Stats::kHistory;
+            }
+            s->lastPresentTicks = uint64_t(now.QuadPart);
+            st.frame = s->frameNumber;
+            st.lastDraws = s->frameDraws;
+            st.lastSkipped = s->frameSkipped;
+            st.lastResolves = s->frameResolves;
+            st.totalDraws = s->draws;
+            st.totalSkipped = s->skipped;
+            st.totalResolves = s->resolves;
+            s->frameDraws = s->frameSkipped = s->frameResolves = 0;
+            st.shaders = s->shaders.size();
+            st.shadersFailed = 0;
+            for (auto& [h, sh] : s->shaders) if (!sh.ok) st.shadersFailed++;
+            st.psos = s->psos.size();
+            st.textures = s->textures.size();
+            st.renderTargets = s->renderTargets.size();
+            st.resolvedTextures = s->resolved.size();
+            st.cpuViews = s->cpuViewCount - uint32_t(s->freeViews.size());
+            st.viewDescriptorsThisFrame = s->viewCursor - s->frame * kViewDescriptorsPerFrame;
+            st.uploadBytesThisFrame = s->uploadCursor;
+            st.backbufferWidth = s->bbWidth;
+            st.backbufferHeight = s->bbHeight;
+            if (s->adapter && s->frameNumber % 30 == 0)
+            {
+                DXGI_QUERY_VIDEO_MEMORY_INFO mi{};
+                if (SUCCEEDED(s->adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mi)))
+                {
+                    st.vramUsage = mi.CurrentUsage;
+                    st.vramBudget = mi.Budget;
+                }
+            }
+            CollectDebugMessages();
+        }
+
         void Present(uint32_t frontbuffer)
         {
             BeginFrame();
+            ResizeIfNeeded();
             uint32_t index = s->swapchain->GetCurrentBackBufferIndex();
             ID3D12Resource* back = s->backbuffers[index].Get();
 
@@ -1123,16 +1228,33 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
                 s->list->SetGraphicsRootSignature(s->blitRoot.Get());
                 s->list->SetPipelineState(s->blitPso.Get());
                 s->list->SetGraphicsRootDescriptorTable(0, gpu);
-                float scale[4] = { float(std::min<uint32_t>(sw, 1280)) / float(sw), float(std::min<uint32_t>(sh, 720)) / float(sh), 0, 0 };
+                // the guest front buffer is the top-left 1280x720 of the source
+                uint32_t srcW = std::min<uint32_t>(sw, 1280), srcH = std::min<uint32_t>(sh, 720);
+                float scale[4] = { float(srcW) / float(sw), float(srcH) / float(sh), 0, 0 };
                 s->list->SetGraphicsRoot32BitConstants(1, 4, scale, 0);
-                D3D12_VIEWPORT vp{ 0, 0, 1280, 720, 0, 1 };
-                D3D12_RECT sc{ 0, 0, 1280, 720 };
+                float bw = float(s->bbWidth), bh = float(s->bbHeight);
+                D3D12_VIEWPORT vp{ 0, 0, bw, bh, 0, 1 };
+                if (s->stats.options.keepAspect)
+                {
+                    float k = std::min(bw / float(srcW), bh / float(srcH));
+                    vp.Width = std::floor(float(srcW) * k);
+                    vp.Height = std::floor(float(srcH) * k);
+                    vp.TopLeftX = std::floor((bw - vp.Width) * 0.5f);
+                    vp.TopLeftY = std::floor((bh - vp.Height) * 0.5f);
+                }
+                D3D12_RECT sc{ 0, 0, LONG(s->bbWidth), LONG(s->bbHeight) };
                 s->list->RSSetViewports(1, &vp);
                 s->list->RSSetScissorRects(1, &sc);
                 s->list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 s->list->DrawInstanced(3, 1, 0, 0);
                 Barrier(source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, sourceState);
                 s->list->SetGraphicsRootSignature(s->root.Get());
+            }
+            UpdateStats();
+            if (overlay::IsVisible())
+            {
+                s->list->OMSetRenderTargets(1, &backRtv, FALSE, nullptr);
+                overlay::Render(s->list.Get(), backRtv, s->bbWidth, s->bbHeight);
             }
             Barrier(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
             SubmitFrame(true);
@@ -1170,9 +1292,13 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
         s->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&s->fence));
         s->fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
+        RECT client{};
+        GetClientRect(s->hwnd, &client);
+        s->bbWidth = std::max<uint32_t>(uint32_t(client.right - client.left), 16);
+        s->bbHeight = std::max<uint32_t>(uint32_t(client.bottom - client.top), 16);
         DXGI_SWAP_CHAIN_DESC1 sd{};
-        sd.Width = 1280;
-        sd.Height = 720;
+        sd.Width = s->bbWidth;
+        sd.Height = s->bbHeight;
         sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         sd.SampleDesc.Count = 1;
         sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -1182,7 +1308,27 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
         ComPtr<IDXGISwapChain1> sc1;
         if (FAILED(s->factory->CreateSwapChainForHwnd(s->queue.Get(), s->hwnd, &sd, nullptr, nullptr, &sc1))) { LOGE("D3D12: no swap chain"); return false; }
         sc1.As(&s->swapchain);
-        for (uint32_t i = 0; i < 2; i++) s->swapchain->GetBuffer(i, IID_PPV_ARGS(&s->backbuffers[i]));
+        s->factory->MakeWindowAssociation(s->hwnd, DXGI_MWA_NO_ALT_ENTER);
+
+        // adapter info for the overlay
+        {
+            LUID luid = s->device->GetAdapterLuid();
+            ComPtr<IDXGIFactory4> f4;
+            if (SUCCEEDED(s->factory.As(&f4))) f4->EnumAdapterByLuid(luid, IID_PPV_ARGS(&s->adapter));
+            if (s->adapter)
+            {
+                DXGI_ADAPTER_DESC2 ad{};
+                s->adapter->GetDesc2(&ad);
+                char name[256] = {};
+                WideCharToMultiByte(CP_UTF8, 0, ad.Description, -1, name, sizeof(name) - 1, nullptr, nullptr);
+                s->stats.adapter = name;
+                s->stats.dedicatedVram = ad.DedicatedVideoMemory;
+                LOGI("D3D12 adapter: %s (%llu MB)", name, (unsigned long long)(ad.DedicatedVideoMemory >> 20));
+            }
+            s->stats.debugLayer = getenv("WOLF_D3D12_DEBUG") != nullptr;
+            if (s->stats.debugLayer) s->device.As(&s->infoQueue);
+            s->stats.cacheDir = s->cacheDir;
+        }
 
         auto heap = [](D3D12_DESCRIPTOR_HEAP_TYPE t, uint32_t n, bool visible, ComPtr<ID3D12DescriptorHeap>& h) {
             D3D12_DESCRIPTOR_HEAP_DESC d{ t, n, visible ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE : D3D12_DESCRIPTOR_HEAP_FLAG_NONE };
@@ -1191,7 +1337,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
         heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1024, false, s->rtvHeap);
         heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 256, false, s->dsvHeap);
         heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kCpuViews, false, s->cpuViewHeap);
-        heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kViewDescriptorsPerFrame * kFrames, true, s->viewHeap);
+        heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kViewDescriptorsPerFrame * kFrames + kOverlayDescriptors, true, s->viewHeap);
         heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, kSamplerTables * 32 * kFrames, true, s->samplerHeap);
         heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 1024, false, s->cpuSamplerHeap);
         s->rtvSize = s->device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
@@ -1286,12 +1432,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
         s->rectGs = CompileHlsl(kRectListGs, "gs_5_0", "main");
 
         // back buffer views and the present blit
-        for (uint32_t i = 0; i < 2; i++)
-        {
-            D3D12_CPU_DESCRIPTOR_HANDLE h = s->rtvHeap->GetCPUDescriptorHandleForHeapStart();
-            h.ptr += size_t(i) * s->rtvSize;
-            s->device->CreateRenderTargetView(s->backbuffers[i].Get(), nullptr, h);
-        }
+        CreateBackbufferViews();
         {
             D3D12_DESCRIPTOR_RANGE r{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
             D3D12_ROOT_PARAMETER p[2]{};
@@ -1341,7 +1482,27 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             if (!s->blitPso) LOGW("D3D12: present blit pipeline missing");
         }
 
-        LOGI("D3D12 renderer ready");
+        LOGI("D3D12 renderer ready (%ux%u)", s->bbWidth, s->bbHeight);
+
+        if (!overlay::g_disabled)
+        {
+            D3D12_CPU_DESCRIPTOR_HANDLE cpu = s->viewHeap->GetCPUDescriptorHandleForHeapStart();
+            D3D12_GPU_DESCRIPTOR_HANDLE gpu = s->viewHeap->GetGPUDescriptorHandleForHeapStart();
+            cpu.ptr += size_t(kViewDescriptorsPerFrame) * kFrames * s->viewSize;
+            gpu.ptr += uint64_t(kViewDescriptorsPerFrame) * kFrames * s->viewSize;
+            overlay::InitInfo oi;
+            oi.hwnd = s->hwnd;
+            oi.device = s->device.Get();
+            oi.queue = s->queue.Get();
+            oi.heap = s->viewHeap.Get();
+            oi.firstCpu = cpu;
+            oi.firstGpu = gpu;
+            oi.descriptorSize = s->viewSize;
+            oi.descriptorCount = kOverlayDescriptors;
+            oi.framesInFlight = int(kFrames);
+            oi.rtvFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+            overlay::Init(oi);
+        }
         return true;
     }
 
@@ -1358,12 +1519,30 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
     {
         if (!s) return;
         WaitIdle();
+        overlay::Shutdown();
         if (s->fenceEvent) CloseHandle(s->fenceEvent);
         delete s;
         s = nullptr;
     }
 
     bool IsActive() { return s != nullptr; }
+
+    Stats* GetStats() { return s ? &s->stats : nullptr; }
+
+    size_t ClearShaderCacheOnDisk()
+    {
+        if (!s) return 0;
+        size_t removed = 0;
+        std::error_code ec;
+        for (auto& e : std::filesystem::directory_iterator(std::filesystem::u8path(s->cacheDir), ec))
+        {
+            auto ext = e.path().extension().string();
+            if (ext == ".cso" || ext == ".hlsl")
+                if (std::filesystem::remove(e.path(), ec)) removed++;
+        }
+        LOGI("Shader cache cleared (%zu files)", removed);
+        return removed;
+    }
 
     void LoadShaderD3D(uint32_t type, uint32_t address, uint32_t sizeDwords, const uint32_t* immediate)
     {

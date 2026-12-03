@@ -167,13 +167,47 @@ set(WOLF_RUNTIME_SOURCES
     src/gpu/xenos_shader.cpp
     src/gpu/texture_convert.cpp
     src/gpu/renderer_d3d12.cpp
+    src/gpu/overlay.cpp
     src/input/input.cpp)
+
+# ------------------------------------------------------------------ Dear ImGui (debug overlay, Windows only)
+# Fetched at configure time (git clone of the tag, or the release archive when git is missing).
+# Offline: -DFETCHCONTENT_SOURCE_DIR_IMGUI=<folder with an imgui checkout>
+set(WOLF_IMGUI_TAG v1.92.9b)
+if (WIN32)
+    include(FetchContent)
+    find_package(Git QUIET)
+    if (GIT_FOUND)
+        FetchContent_Declare(imgui GIT_REPOSITORY https://github.com/ocornut/imgui.git GIT_TAG ${WOLF_IMGUI_TAG} GIT_SHALLOW TRUE)
+    else()
+        FetchContent_Declare(imgui URL https://github.com/ocornut/imgui/archive/refs/tags/${WOLF_IMGUI_TAG}.tar.gz DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    endif()
+    FetchContent_MakeAvailable(imgui)
+    add_library(wolf_imgui STATIC
+        ${imgui_SOURCE_DIR}/imgui.cpp
+        ${imgui_SOURCE_DIR}/imgui_draw.cpp
+        ${imgui_SOURCE_DIR}/imgui_tables.cpp
+        ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_dx12.cpp)
+    target_include_directories(wolf_imgui PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+    target_compile_definitions(wolf_imgui PUBLIC WOLF_HAS_IMGUI IMGUI_DISABLE_OBSOLETE_FUNCTIONS PRIVATE NOMINMAX)
+    if (MSVC)
+        target_compile_options(wolf_imgui PRIVATE /EHsc)
+    else()
+        # MSVC picks these up through #pragma comment(lib, ...)
+        target_link_libraries(wolf_imgui PUBLIC d3dcompiler_47 dwmapi gdi32)
+    endif()
+endif()
 
 if (WOLF_SKIP_RECOMP)
     # CI: compile the runtime against a placeholder layout to catch errors without game files
     add_library(projectwolf_runtime_check OBJECT ${WOLF_RUNTIME_SOURCES})
     target_include_directories(projectwolf_runtime_check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ci/ppc_placeholder ${THIRDPARTY_ROOT}/simde)
     target_link_libraries(projectwolf_runtime_check PRIVATE WolfXenonUtils)
+    if (WIN32)
+        target_link_libraries(projectwolf_runtime_check PRIVATE wolf_imgui)
+    endif()
     target_compile_options(projectwolf_runtime_check PRIVATE ${WOLF_ARCH_FLAGS} ${WOLF_NOALIAS})
     target_compile_definitions(projectwolf_runtime_check PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
     return()
@@ -187,6 +221,9 @@ if (WOLF_ASAN)
     target_link_options(projectwolf PRIVATE -fsanitize=address)
 endif()
 target_link_libraries(projectwolf PRIVATE WolfPPC WolfXenonUtils)
+if (WIN32)
+    target_link_libraries(projectwolf PRIVATE wolf_imgui)
+endif()
 target_compile_options(projectwolf PRIVATE ${WOLF_ARCH_FLAGS} ${WOLF_NOALIAS})
 target_compile_definitions(projectwolf PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
 if (WIN32)
