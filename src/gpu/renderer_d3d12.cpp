@@ -134,6 +134,7 @@ namespace wolf::d3d12
             ComPtr<ID3D12PipelineState> blitPso;
 
             pD3DCompile compile = nullptr;
+            HRESULT (WINAPI* createBlob)(SIZE_T, ID3DBlob**) = nullptr;
             std::string cacheDir;
             uint64_t draws = 0, skipped = 0;
         };
@@ -268,7 +269,7 @@ namespace wolf::d3d12
             {
                 std::ifstream f(cached, std::ios::binary);
                 std::vector<char> data((std::istreambuf_iterator<char>(f)), {});
-                if (!data.empty() && SUCCEEDED(D3DCreateBlob(data.size(), &blob)))
+                if (!data.empty() && s->createBlob && SUCCEEDED(s->createBlob(data.size(), &blob)))
                 {
                     memcpy(blob->GetBufferPointer(), data.data(), data.size());
                     return blob;
@@ -1276,7 +1277,11 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
         s->device->CreateShaderResourceView(nullptr, &nd, s->nullSrvCube);
 
         HMODULE compiler = LoadLibraryW(L"d3dcompiler_47.dll");
-        if (compiler) s->compile = reinterpret_cast<pD3DCompile>(GetProcAddress(compiler, "D3DCompile"));
+        if (compiler)
+        {
+            s->compile = reinterpret_cast<pD3DCompile>(GetProcAddress(compiler, "D3DCompile"));
+            s->createBlob = reinterpret_cast<decltype(s->createBlob)>(GetProcAddress(compiler, "D3DCreateBlob"));
+        }
         if (!s->compile) LOGW("D3D12: d3dcompiler_47.dll not found, only cached shaders can be used");
         s->rectGs = CompileHlsl(kRectListGs, "gs_5_0", "main");
 
