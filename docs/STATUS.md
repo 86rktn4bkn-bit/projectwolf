@@ -67,6 +67,18 @@ _Letzte Aktualisierung: 03.12.2026, 23:15_
 - Das Spiel liest seine Kommandozeile aus `devkit:\Tungsten\cmdline.txt` → `--args` schreibt dort hinein.
 - Gelesene Pfade beim Start: `DEVKIT:\Tungsten\cmdline.txt`, `DEVKIT:\ZION-SAVES\base\*` (Overrides), dann `GAME:\base\*`.
 
+## Windows-EXE im Container bauen (für Marco, nicht öffentlich)
+
+Die EXE enthält den übersetzten Spielcode → **nie als öffentliches Release hochladen**, nur direkt an Marco schicken.
+```
+apt-get install mingw-w64-x86-64-dev g++-mingw-w64-x86-64-posix
+cmake -S . -B build-win -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-clang.cmake \
+      -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG" -DCMAKE_C_FLAGS_RELEASE="-O2 -DNDEBUG" \
+      -DWOLF_HOST_RECOMP=build-linux/tools/XenonRecomp/XenonRecomp -DWOLF_XEX_PATH=/pfad/Tungsten.xex
+ninja -C build-win -j2 projectwolf      # ~5 min für alles, danach Sekunden
+```
+Ergebnis: statische `projectwolf.exe` (~53 MB, braucht nur Windows-DLLs). Wine läuft im Container nicht.
+
 ## Test unter Linux (Container)
 
 ```
