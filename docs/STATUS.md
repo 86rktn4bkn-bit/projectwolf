@@ -1,6 +1,6 @@
 # Status / Übergabe
 
-_Letzte Aktualisierung: 03.12.2026, 23:15_
+_Letzte Aktualisierung: 04.12.2026, 01:00_
 
 ## Kurzfassung
 
@@ -13,10 +13,41 @@ _Letzte Aktualisierung: 03.12.2026, 23:15_
 | GPU-Frontend (PM4-Ringpuffer, Fences, Interrupts, VdSwap) | ✅ stabil 60 FPS (Swaps), ~33 Draws pro Frame, keine Timeouts mehr |
 | Fenster + Tastatur/Controller (Windows) | ✅ Eingaben gehen an XInput/Keystroke-API |
 | Shader-Übersetzer (Xenos-Microcode → HLSL SM5) | ✅ 11 gedumpte Shader übersetzen und kompilieren fehlerfrei |
-| **Rendering (Xenos → D3D12)** | 🟡 v1 geschrieben, kompiliert (CI), **auf echter Hardware noch nicht getestet** |
+| **Rendering (Xenos → D3D12)** | 🟡 v1 läuft auf Marcos PC: Titelbild, Hauptmenü und Dev-Menü sichtbar, 30–60 FPS, 0 übersprungene Draws |
+| Debug-Overlay (Dear ImGui, F1) | ✅ Performance, Map-Loader, Konsole, Renderer, Log (auf Hardware noch nicht gesehen) |
 | Audio-Ausgabe / XMA-Dekodierung | ❌ Callbacks laufen, Ton wird verworfen |
 
 ## Hier weitermachen
+
+0. [ ] **Overlay-EXE vom 04.12. auf Marcos PC prüfen**: F1 öffnen, Maus/Tastatur im Overlay, Karte über
+       Map-Loader/F5 laden (`devmap game/wolf/c03/c03p3`), Konsole schickt Befehle, Log zeigt `[Spiel]`-Zeilen.
+       Danach: Bild der Karte c03p3 ansehen → nächste Renderer-Fehler.
+
+### Tastenbelegung (Stand 04.12.2026)
+| Taste | Funktion |
+| --- | --- |
+| F1 | Debug-Overlay ein/aus (dann gehen Maus + Tastatur ans Overlay, Controller weiter ans Spiel) |
+| F5 | ausgewählte Karte laden (`devmap`, Standard `game/wolf/c03/c03p3`) |
+| ^ (Scancode 0x29) | Spielkonsole (VK_OEM_3), Escape schließt den Tipp-Modus |
+| Tab + P | Dev-Menü im Titelbild (Back halten + Start) |
+| Pfeiltasten | Steuerkreuz (Menüs, Dev-Menü) |
+| W A S D / I J K L | linker / rechter Stick |
+| Enter/Leertaste A, Esc B, E X, R Y, Q LB, F RB, Z/Bild↑ LT, X/Bild↓ RT, Shift/C Stick-Klick | |
+
+### Overlay-Aufbau (`src/gpu/overlay.cpp`)
+- ImGui v1.92.9b per FetchContent (git-Tag, ohne git: Release-Archiv). Offline/Container:
+  `-DFETCHCONTENT_SOURCE_DIR_IMGUI=/home/claude/imgui-src`.
+- Threads: Fensterprozedur (Hauptthread) und Present (GPU-Thread) nehmen beide `s_lock`;
+  ImGui-Win32-Handler läuft so auf dem Fensterthread, NewFrame/Render im Present nach dem Blit.
+- 64 Deskriptoren hinter den Frame-Bereichen des Shader-visible-Heaps gehören ImGui.
+- Konsole/Map-Loader tippen Befehle per Keystroke-Injektion (`InputSendConsoleCommand`) in die Spielkonsole.
+- Kartenliste: Suche nach `maps/<pfad>.entities` in `base\*.resources` (Dump enthält nur `box` und
+  `game/wolf/c03/c03p3`; devmap braucht den langen Pfad).
+- Backbuffer folgt der Fenstergröße, Bild 16:9 mit Rändern (vorher 1280×720 oben links).
+- `+logFile 2`: `qconsole.log` des Spiels wird in unser Log gespiegelt (`[Spiel] `, Wiederholungen zusammengefasst).
+- Der rote Zähler „NumWarningsTotal“ zählt Spiel-Warnungen: Dev-Menü-Kartenliste verweist auf Karten,
+  die im Dump fehlen („…proc was not in the cache table“), fehlende Decls, `_vmtr.pages_minlod`.
+  Kein Fehler von uns; `con_drawWarnings 0` blendet ihn aus.
 
 1. [ ] **Renderer v1 auf Marcos PC testen** (`build.bat`, dann `projectwolf.exe`): Log auf
        `D3D12 renderer ready`, `D3D12: render target …`, `Shader compile failed`, `pipeline creation failed`
