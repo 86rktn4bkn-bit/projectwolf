@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "xex.h"
 #include "image.h"
 #include <cassert>
@@ -221,7 +222,11 @@ Image Xex2LoadImage(const uint8_t* data, size_t dataSize)
                 imageSize += blocks[i].dataSize + blocks[i].zeroSize;
             }
 
-            result = std::make_unique<uint8_t[]>(imageSize);
+            // The blocks can add up to less than the image size from the security info
+            // (Tungsten.xex: 0x1828000 vs 0x1830000); the rest of the image is zero.
+            const size_t allocSize = std::max<size_t>(imageSize, security->imageSize);
+            result = std::make_unique<uint8_t[]>(allocSize);
+            memset(result.get() + imageSize, 0, allocSize - imageSize);
             auto* destData = result.get();
 
             for (size_t i = 0; i < numBlocks; i++)
