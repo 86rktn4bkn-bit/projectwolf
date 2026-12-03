@@ -1,6 +1,6 @@
 # Status / Übergabe
 
-_Letzte Aktualisierung: 04.12.2026, 01:00_
+_Letzte Aktualisierung: 04.12.2026, 01:05_
 
 ## Kurzfassung
 
@@ -19,6 +19,17 @@ _Letzte Aktualisierung: 04.12.2026, 01:00_
 
 ## Hier weitermachen
 
+0a. [ ] **Konsolen-Injektion geht noch nicht** (F5, Overlay-Konsole, Map-Loader): Das Spiel holt die
+       Keystrokes ab (WOLF_TRACE_KEYS=1 zeigt sie), reagiert aber nicht – VK_OEM_3 öffnet die Konsole
+       offenbar nicht. Tastatur-Ring: Objekt 0x836DA2B8 (vtable 0x822798B8), Thread-Funktion sub_829E59F8
+       ruft XInputGetKeystroke(255, 2, …) über sub_83091238. Nächster Schritt: den Verbraucher des Rings
+       finden und die VK→idKey-Tabelle bzw. die Konsolentaste herauslesen. Test im Container:
+       `WOLF_TRACE_KEYS=1 WOLF_AUTOCMD="45:devmap game/wolf/c03/c03p3" projectwolf --headless ...`
+       Level laden geht über das Dev-Menü (Tab+P, Pfeiltasten, Enter).
+0b. [ ] **Nach dem Laden von c03p3 (über das Dev-Menü) stand das Spiel bei Marco fast still** (0–0,2 FPS ab
+       ~2 s nach „12.1 seconds to load game/wolf/c03/c03p3“ und dem Autosave). Unklar, ob durch den
+       F1-Klick-Deadlock (behoben 04.12.) oder echt (Renderer zu langsam im Level / Autosave wartet).
+       Linux-Test mit `--args "+devmap …"` geht nicht: „A user must be signed in to launch a map on the 360“.
 0. [ ] **Overlay-EXE vom 04.12. auf Marcos PC prüfen**: F1 öffnen, Maus/Tastatur im Overlay, Karte über
        Map-Loader/F5 laden (`devmap game/wolf/c03/c03p3`), Konsole schickt Befehle, Log zeigt `[Spiel]`-Zeilen.
        Danach: Bild der Karte c03p3 ansehen → nächste Renderer-Fehler.
