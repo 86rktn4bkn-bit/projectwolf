@@ -1,0 +1,190 @@
+cmake_minimum_required(VERSION 3.20)
+project(projectwolf C CXX)
+
+# ---------------------------------------------------------------------------------------------
+# projectwolf: native PC port of the Wolfenstein (Feb 23 2013) Xbox 360 prototype.
+#
+# The executable code is recompiled from YOUR copy of Tungsten.xex while configuring:
+#   cmake -S . -B build -G Ninja -DWOLF_XEX_PATH="C:/.../Tungsten.xex"
+# Nothing from the game is stored in this repository.
+# ---------------------------------------------------------------------------------------------
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if (NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+endif()
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+if (NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    message(FATAL_ERROR "projectwolf must be built with Clang (clang-cl on Windows). Use build.bat.")
+endif()
+
+set(WOLF_XEX_PATH "" CACHE FILEPATH "Path to Tungsten.xex from the Feb 23 2013 dump")
+option(WOLF_SKIP_RECOMP "Only build tools and runtime objects (CI, no game files)" OFF)
+
+set(XENON_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/XenonRecomp)
+set(THIRDPARTY_ROOT ${XENON_ROOT}/thirdparty)
+set(WOLF_PPC_DIR ${CMAKE_BINARY_DIR}/ppc)
+set(WOLF_TOOLS_DIR ${CMAKE_BINARY_DIR}/tools)
+
+# ------------------------------------------------------------------ 1. host tool (XenonRecomp)
+if (WIN32)
+    set(WOLF_RECOMP_EXE ${WOLF_TOOLS_DIR}/XenonRecomp/XenonRecomp.exe)
+else()
+    set(WOLF_RECOMP_EXE ${WOLF_TOOLS_DIR}/XenonRecomp/XenonRecomp)
+endif()
+
+if (NOT EXISTS ${WOLF_RECOMP_EXE})
+    message(STATUS "projectwolf: building the recompiler (XenonRecomp) ...")
+    execute_process(
+        COMMAND ${CMAKE_COMMAND} -S ${XENON_ROOT} -B ${WOLF_TOOLS_DIR} -G ${CMAKE_GENERATOR}
+                -DCMAKE_BUILD_TYPE=Release
+                -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER} -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+        RESULT_VARIABLE result)
+    if (NOT result EQUAL 0)
+        message(FATAL_ERROR "Configuring XenonRecomp failed")
+    endif()
+    execute_process(COMMAND ${CMAKE_COMMAND} --build ${WOLF_TOOLS_DIR} --target XenonRecomp --config Release
+                    RESULT_VARIABLE result)
+    if (NOT result EQUAL 0)
+        message(FATAL_ERROR "Building XenonRecomp failed")
+    endif()
+endif()
+
+# ------------------------------------------------------------------ 2. recompile Tungsten.xex
+if (NOT WOLF_SKIP_RECOMP)
+    if (NOT EXISTS "${WOLF_XEX_PATH}")
+        message(FATAL_ERROR "Set WOLF_XEX_PATH to your Tungsten.xex (e.g. -DWOLF_XEX_PATH=C:/Users/you/Downloads/.../Tungsten.xex)")
+    endif()
+    file(TO_CMAKE_PATH "${WOLF_XEX_PATH}" WOLF_XEX_PATH_CMAKE)
+
+    set(WOLF_RECOMP_CONFIG_DIR ${CMAKE_BINARY_DIR}/recomp)
+    file(MAKE_DIRECTORY ${WOLF_RECOMP_CONFIG_DIR} ${WOLF_PPC_DIR})
+    configure_file(${CMAKE_CURRENT_SOURCE_DIR}/config/tungsten_switch_tables.toml ${WOLF_RECOMP_CONFIG_DIR}/tungsten_switch_tables.toml COPYONLY)
+    set(WOLF_XEX_PATH ${WOLF_XEX_PATH_CMAKE})
+    set(WOLF_PPC_OUT_DIR ${WOLF_PPC_DIR})
+    set(WOLF_SWITCH_TABLES tungsten_switch_tables.toml)
+    configure_file(${CMAKE_CURRENT_SOURCE_DIR}/config/tungsten.toml.in ${WOLF_RECOMP_CONFIG_DIR}/tungsten.toml @ONLY)
+
+    # Re-run the recompiler whenever the executable, the configuration or the recompiler changes.
+    file(MD5 ${WOLF_XEX_PATH_CMAKE} xex_hash)
+    file(MD5 ${WOLF_RECOMP_CONFIG_DIR}/tungsten.toml cfg_hash)
+    file(MD5 ${WOLF_RECOMP_CONFIG_DIR}/tungsten_switch_tables.toml sw_hash)
+    file(MD5 ${XENON_ROOT}/XenonRecomp/recompiler.cpp rc_hash)
+    file(MD5 ${XENON_ROOT}/XenonUtils/ppc_context.h ctx_hash)
+    set(stamp "${xex_hash}-${cfg_hash}-${sw_hash}-${rc_hash}-${ctx_hash}")
+    set(stamp_file ${WOLF_PPC_DIR}/recomp.stamp)
+    set(old_stamp "")
+    if (EXISTS ${stamp_file})
+        file(READ ${stamp_file} old_stamp)
+    endif()
+
+    if (NOT old_stamp STREQUAL stamp OR NOT EXISTS ${WOLF_PPC_DIR}/ppc_func_mapping.cpp)
+        if (NOT xex_hash STREQUAL "${WOLF_EXPECTED_XEX_MD5}" AND WOLF_EXPECTED_XEX_MD5)
+            message(WARNING "Tungsten.xex has an unexpected checksum (${xex_hash}); the jump tables may not match.")
+        endif()
+        message(STATUS "projectwolf: recompiling Tungsten.xex to C++ (takes a minute) ...")
+        file(GLOB old_files ${WOLF_PPC_DIR}/*)
+        if (old_files)
+            file(REMOVE ${old_files})
+        endif()
+        execute_process(
+            COMMAND ${WOLF_RECOMP_EXE} tungsten.toml ${XENON_ROOT}/XenonUtils/ppc_context.h
+            WORKING_DIRECTORY ${WOLF_RECOMP_CONFIG_DIR}
+            OUTPUT_FILE ${CMAKE_BINARY_DIR}/recomp.log
+            ERROR_FILE ${CMAKE_BINARY_DIR}/recomp.log
+            RESULT_VARIABLE result)
+        if (NOT result EQUAL 0 OR NOT EXISTS ${WOLF_PPC_DIR}/ppc_func_mapping.cpp)
+            message(FATAL_ERROR "Recompiling failed, see ${CMAKE_BINARY_DIR}/recomp.log")
+        endif()
+        file(WRITE ${stamp_file} "${stamp}")
+    endif()
+    file(GLOB WOLF_PPC_SOURCES ${WOLF_PPC_DIR}/ppc_recomp.*.cpp ${WOLF_PPC_DIR}/ppc_func_mapping.cpp)
+    list(LENGTH WOLF_PPC_SOURCES n)
+    message(STATUS "projectwolf: ${n} generated source files")
+endif()
+
+# ------------------------------------------------------------------ 3. libraries
+add_subdirectory(${THIRDPARTY_ROOT}/disasm ${CMAKE_BINARY_DIR}/disasm)
+add_library(WolfXenonUtils STATIC
+    ${XENON_ROOT}/XenonUtils/xex.cpp
+    ${XENON_ROOT}/XenonUtils/image.cpp
+    ${XENON_ROOT}/XenonUtils/xex_patcher.cpp
+    ${XENON_ROOT}/XenonUtils/memory_mapped_file.cpp
+    ${THIRDPARTY_ROOT}/libmspack/libmspack/mspack/lzxd.c
+    ${THIRDPARTY_ROOT}/tiny-AES-c/aes.c)
+target_include_directories(WolfXenonUtils PUBLIC ${XENON_ROOT}/XenonUtils ${THIRDPARTY_ROOT}/simde ${THIRDPARTY_ROOT}/TinySHA1
+    PRIVATE ${THIRDPARTY_ROOT}/libmspack/libmspack/mspack ${THIRDPARTY_ROOT}/tiny-AES-c)
+target_compile_definitions(WolfXenonUtils PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_link_libraries(WolfXenonUtils PUBLIC disasm)
+
+if (MSVC)
+    set(WOLF_ARCH_FLAGS /clang:-march=x86-64-v2)
+    set(WOLF_NOALIAS /clang:-fno-strict-aliasing)
+else()
+    set(WOLF_ARCH_FLAGS -march=x86-64-v2)
+    set(WOLF_NOALIAS -fno-strict-aliasing)
+endif()
+
+# ------------------------------------------------------------------ 4. generated code
+if (NOT WOLF_SKIP_RECOMP)
+    add_library(WolfPPC STATIC ${WOLF_PPC_SOURCES})
+    target_include_directories(WolfPPC PUBLIC ${WOLF_PPC_DIR} ${THIRDPARTY_ROOT}/simde)
+    target_compile_options(WolfPPC PRIVATE ${WOLF_ARCH_FLAGS} ${WOLF_NOALIAS} -Wno-everything)
+    if (MSVC)
+        target_compile_options(WolfPPC PRIVATE /FI${CMAKE_CURRENT_SOURCE_DIR}/src/ppc/ppc_overrides.h)
+    else()
+        target_compile_options(WolfPPC PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/src/ppc/ppc_overrides.h)
+    endif()
+    target_precompile_headers(WolfPPC PRIVATE ${WOLF_PPC_DIR}/ppc_recomp_shared.h)
+    if (MSVC)
+        target_compile_options(WolfPPC PRIVATE /bigobj)
+    endif()
+endif()
+
+# ------------------------------------------------------------------ 5. runtime
+set(WOLF_RUNTIME_SOURCES
+    src/main.cpp
+    src/core/log.cpp
+    src/core/memory.cpp
+    src/core/platform.cpp
+    src/core/crash.cpp
+    src/kernel/objects.cpp
+    src/kernel/threads.cpp
+    src/kernel/module.cpp
+    src/kernel/file_system.cpp
+    src/kernel/imports_kernel.cpp
+    src/kernel/imports_rtl.cpp
+    src/kernel/imports_xam.cpp
+    src/kernel/audio.cpp
+    src/kernel/exports.cpp
+    src/gpu/command_processor.cpp
+    src/gpu/renderer_window.cpp
+    src/input/input.cpp)
+
+if (WOLF_SKIP_RECOMP)
+    # CI: compile the runtime against a placeholder layout to catch errors without game files
+    add_library(projectwolf_runtime_check OBJECT ${WOLF_RUNTIME_SOURCES})
+    target_include_directories(projectwolf_runtime_check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ci/ppc_placeholder ${THIRDPARTY_ROOT}/simde)
+    target_link_libraries(projectwolf_runtime_check PRIVATE WolfXenonUtils)
+    target_compile_options(projectwolf_runtime_check PRIVATE ${WOLF_ARCH_FLAGS} ${WOLF_NOALIAS})
+    target_compile_definitions(projectwolf_runtime_check PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+    return()
+endif()
+
+add_executable(projectwolf ${WOLF_RUNTIME_SOURCES})
+target_link_libraries(projectwolf PRIVATE WolfPPC WolfXenonUtils)
+target_compile_options(projectwolf PRIVATE ${WOLF_ARCH_FLAGS} ${WOLF_NOALIAS})
+target_compile_definitions(projectwolf PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+if (WIN32)
+    target_link_libraries(projectwolf PRIVATE xinput ole32 uuid shell32 user32 gdi32)
+    if (MSVC)
+        target_compile_options(projectwolf PRIVATE /EHsc)
+        target_link_options(projectwolf PRIVATE /STACK:16777216)
+    endif()
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(projectwolf PRIVATE Threads::Threads)
+    target_link_options(projectwolf PRIVATE -fuse-ld=lld)
+endif()

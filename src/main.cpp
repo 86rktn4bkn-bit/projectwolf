@@ -1,0 +1,132 @@
+// projectwolf - native PC port of the Wolfenstein (Feb 23 2013, Xbox 360) prototype.
+//
+// Usage: projectwolf [--game <folder with Tungsten.xex>] [--data <folder>] [--headless]
+//                    [--trace] [--args "<extra engine command line>"]
+#include "core/log.h"
+#include "core/memory.h"
+#include "core/platform.h"
+#include "kernel/kernel.h"
+#include "gpu/renderer.h"
+#include "input/input.h"
+
+#include <filesystem>
+#include <fstream>
+#include <thread>
+#include <cstdlib>
+
+namespace fs = std::filesystem;
+
+namespace wolf
+{
+    std::string g_commandLineExtra;
+    bool LoadExecutable(const std::string& path);
+    void CrashHandlerInstall();
+    void KernelStartClock();
+}
+
+using namespace wolf;
+
+static std::string ReadIni(const fs::path& ini, const std::string& key)
+{
+    std::ifstream f(ini);
+    std::string line;
+    while (std::getline(f, line))
+    {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind(key + "=", 0) == 0) return line.substr(key.size() + 1);
+    }
+    return {};
+}
+
+static void WriteIni(const fs::path& ini, const std::string& key, const std::string& value)
+{
+    std::vector<std::string> lines;
+    {
+        std::ifstream f(ini);
+        std::string line;
+        while (std::getline(f, line))
+            if (line.rfind(key + "=", 0) != 0) lines.push_back(line);
+    }
+    lines.push_back(key + "=" + value);
+    std::ofstream f(ini, std::ios::trunc);
+    for (auto& l : lines) f << l << "\n";
+}
+
+static bool IsGameFolder(const std::string& dir)
+{
+    std::error_code ec;
+    return !dir.empty() && fs::exists(fs::u8path(dir) / "Tungsten.xex", ec);
+}
+
+int main(int argc, char** argv)
+{
+    std::string exeDir = PlatformExecutableDir();
+    fs::path ini = fs::u8path(exeDir) / "projectwolf.ini";
+    std::string gameDir, dataDir;
+    bool headless = false;
+
+    for (int i = 1; i < argc; i++)
+    {
+        std::string a = argv[i];
+        if (a == "--game" && i + 1 < argc) gameDir = argv[++i];
+        else if (a == "--data" && i + 1 < argc) dataDir = argv[++i];
+        else if (a == "--headless") headless = true;
+        else if (a == "--trace") g_logLevel = LogLevel::Trace;
+        else if (a == "--args" && i + 1 < argc) g_commandLineExtra = argv[++i];
+    }
+
+    LogInit(ToUtf8(fs::u8path(exeDir) / "projectwolf.log"));
+    LOGI("projectwolf starting (%s)", exeDir.c_str());
+    CrashHandlerInstall();
+
+    if (gameDir.empty()) gameDir = ReadIni(ini, "game_folder");
+    if (g_commandLineExtra.empty()) g_commandLineExtra = ReadIni(ini, "engine_args");
+    if (!IsGameFolder(gameDir))
+    {
+        PlatformMessageBox("projectwolf", "Bitte waehle im naechsten Fenster den Ordner aus, in dem Tungsten.xex liegt.");
+        gameDir = PlatformPickFolder("Ordner mit Tungsten.xex auswaehlen");
+        if (!IsGameFolder(gameDir))
+        {
+            LOGE("No folder containing Tungsten.xex was selected (use --game <folder>)");
+            PlatformMessageBox("projectwolf", "Im gewaehlten Ordner wurde keine Tungsten.xex gefunden.");
+            return 1;
+        }
+        WriteIni(ini, "game_folder", gameDir);
+    }
+    if (dataDir.empty()) dataDir = ToUtf8(fs::u8path(exeDir) / "wolfdata");
+
+    if (!MemoryInit()) return 1;
+    InputInit();
+    FileSystemInit(gameDir, dataDir);
+    if (!LoadExecutable(ToUtf8(fs::u8path(gameDir) / "Tungsten.xex")))
+    {
+        PlatformMessageBox("projectwolf", "Tungsten.xex konnte nicht geladen werden. Details in projectwolf.log.");
+        return 1;
+    }
+    KernelStartClock();
+    if (!RendererInit(headless)) LOGW("Window could not be created, running headless");
+    GpuInit();
+
+    LOGI("Starting title at %08X", g_module.entryPoint);
+    ThreadsSetMainEntry(g_module.entryPoint, std::max<uint32_t>(g_module.defaultStackSize, 0x100000));
+
+    while (!g_exitRequested)
+    {
+        if (!RendererPumpMessages())
+        {
+            LOGI("Window closed");
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    LOGI("Shutting down");
+    LogFlush();
+    ThreadsRequestExit(0);
+    GpuShutdown();
+    AudioShutdown();
+    RendererShutdown();
+    LogFlush();
+    // Guest threads cannot be unwound cleanly from the outside; end the process.
+    std::_Exit(0);
+}

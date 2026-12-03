@@ -1,0 +1,28 @@
+# Compiles the recompiler and the runtime on Windows (clang-cl) without any game files.
+# The game itself can only be built locally with your own Tungsten.xex (see README).
+name: check
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DWOLF_SKIP_RECOMP=ON
+      - name: Build runtime objects
+        run: cmake --build build --target projectwolf_runtime_check
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DWOLF_SKIP_RECOMP=ON
+      - name: Build runtime objects
+        run: cmake --build build --target projectwolf_runtime_check

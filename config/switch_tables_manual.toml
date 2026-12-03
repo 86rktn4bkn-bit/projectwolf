@@ -1,0 +1,9 @@
+# Jump tables the automatic finder cannot resolve (index comes from memory, bound checked earlier).
+[[switch]]
+base = 0x82E1162C
+r = 10
+default = 0x82E1552C
+labels = [
+    0x82E11694, 0x82E1207C, 0x82E12418, 0x82E12BE8, 0x82E12874, 0x82E128B4,
+    0x82E12704, 0x82E124D4, 0x82E11660, 0x82E12AA8, 0x82E129F8, 0x82E147EC,
+]
