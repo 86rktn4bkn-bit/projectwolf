@@ -1,6 +1,6 @@
 # Status / Übergabe
 
-_Letzte Aktualisierung: 03.12.2026, 19:10_
+_Letzte Aktualisierung: 03.12.2026, 23:15_
 
 ## Kurzfassung
 
@@ -11,17 +11,31 @@ _Letzte Aktualisierung: 03.12.2026, 19:10_
 | Kernel-Ersatz (258 Importe: Threads, Events, Dateien, Speicher, XAM, Netzwerk-Stubs) | ✅ erste Version |
 | Spielstart | ✅ bootet: Job-Threads, Loader, Renderer-, Sound- und Streaming-Threads laufen, Config-Dateien und `.resources` werden gelesen |
 | GPU-Frontend (PM4-Ringpuffer, Fences, Interrupts, VdSwap) | ✅ stabil 60 FPS (Swaps), ~33 Draws pro Frame, keine Timeouts mehr |
-| Fenster + Tastatur/Controller (Windows) | ✅ Fenster zeigt Status, Eingaben gehen an XInput/Keystroke-API |
-| **Rendering (Xenos → D3D12)** | ❌ noch nicht begonnen |
+| Fenster + Tastatur/Controller (Windows) | ✅ Eingaben gehen an XInput/Keystroke-API |
+| Shader-Übersetzer (Xenos-Microcode → HLSL SM5) | ✅ 11 gedumpte Shader übersetzen und kompilieren fehlerfrei |
+| **Rendering (Xenos → D3D12)** | 🟡 v1 geschrieben, kompiliert (CI), **auf echter Hardware noch nicht getestet** |
 | Audio-Ausgabe / XMA-Dekodierung | ❌ Callbacks laufen, Ton wird verworfen |
 
 ## Hier weitermachen
 
-1. [ ] **Renderer (D3D12)** – das Spiel läuft jetzt stabil in seiner Hauptschleife (60 Swaps/s), es fehlt nur die Ausgabe:
-       - Xenos-Shader-Microcode (`IM_LOAD`/`IM_LOAD_IMMEDIATE`) → HLSL/DXIL übersetzen
-       - Register-State (Render-Targets, Viewport, Blend, Depth) aus dem Registerfile lesen
-       - Vertex-Fetch (Fetch-Konstanten 0x4800+), Texturen (Tiling, DXT/CTX1-Formate)
-       - EDRAM-Resolves → Frontbuffer, Present im Fenster
+1. [ ] **Renderer v1 auf Marcos PC testen** (`build.bat`, dann `projectwolf.exe`): Log auf
+       `D3D12 renderer ready`, `D3D12: render target …`, `Shader compile failed`, `pipeline creation failed`
+       und die Statistik `D3D12: frame N, … draws, … skipped` prüfen. Fehlgeschlagene Shader landen als
+       `wolfdata/shadercache/*.failed.hlsl`. Mit `WOLF_D3D12_DEBUG=1` läuft die D3D12-Debug-Schicht.
+       `--no-d3d12` schaltet auf die alte Statusanzeige zurück.
+   Aufbau v1 (`src/gpu/renderer_d3d12.cpp`):
+       - Root Signature: b0 VS-Konstanten, b0 PS-Konstanten, b1 Bool/Loop, b2 Fetch-Konstanten, b3 System
+         (NDC-Skalierung, Index-Offset, Texturgrößen), Tabelle t0–t96 (t0 = 512-MB-Spiegel des physischen
+         Speichers als ByteAddressBuffer für Vertex-Fetch, t1+ 2D, t33+ 3D, t65+ Cube), Sampler s0–s31
+       - Render Targets pro (EDRAM-Basis, Format), Größe aus Pitch + Scissor; Tiefe D24S8
+       - Texturen: nur oberste Mip-Stufe, untiled + konvertiert auf der CPU, Cache nach Fetch-Konstante
+         (Achtung: Inhalt wird nicht neu geladen, wenn das Spiel die Daten an gleicher Adresse ändert)
+       - `RB_MODECONTROL == 6` → Resolve: Kopie des RT in eine Textur, Schlüssel = Zieladresse;
+         Clears über `RB_COPY_CONTROL` Bit 8/9
+       - VdSwap → Blit der Frontbuffer-Textur (oder letztes RT) in den 1280×720-Backbuffer
+       - Rect-Lists über Geometry Shader, Fans/Quads werden zu Dreieckslisten umgebaut
+   Offen danach: Mip-Stufen, 3D-Texturen, Stencil, EDRAM-Aliasing, Resolve-Rechteck/Offsets,
+       Gamma/Formate, Textur-Neuladen bei Änderungen (Megatexture).
 2. [ ] Start dauert ~10 s: das Spiel legt `cache:\FileCache000-484.bin` an, eine Datei pro Vblank (16,7 ms).
        Vermutlich Absicht (Lade-Schleife wartet pro Datei auf Vblank) – evtl. Dateien vorab anlegen/größe prüfen.
 3. [ ] `XamVoiceSetMicArrayIdleUsers` (dynamisch über XexGetProcedureAddress) implementieren (stub reicht).
