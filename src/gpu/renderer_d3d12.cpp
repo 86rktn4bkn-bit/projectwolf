@@ -34,11 +34,17 @@
 
 #include <unordered_map>
 #include <map>
+#include <atomic>
+#include <deque>
+#include <functional>
+#include <condition_variable>
+#include <thread>
 #include <mutex>
 #include <filesystem>
 #include <fstream>
 #include <algorithm>
 #include <cmath>
+#include <cerrno>
 #include <chrono>
 
 using Microsoft::WRL::ComPtr;
@@ -59,11 +65,72 @@ namespace wolf::d3d12
 
         struct float4 { float x, y, z, w; };
 
+        // state: 0 compiling (on the worker), 1 ready, 2 failed
         struct Shader
         {
-            bool ok = false;
+            std::atomic<int> state{ 0 };
             TranslatedShader info;
             ComPtr<ID3DBlob> blob;
+            bool Ready() const { return state.load(std::memory_order_acquire) == 1; }
+        };
+
+        struct PsoEntry
+        {
+            std::atomic<int> state{ 0 };
+            ComPtr<ID3D12PipelineState> pso;
+        };
+
+        // Background jobs (shader compilation, pipeline creation): with the D3D compiler a long
+        // translated shader takes seconds, so draws that need it are skipped until it is ready
+        // instead of stopping the whole game.
+        struct Worker
+        {
+            std::mutex lock;
+            std::condition_variable cv;
+            std::deque<std::function<void()>> jobs;
+            std::vector<std::thread> threads;
+            bool stop = false;
+            std::atomic<int> pending{ 0 };
+
+            void Start(unsigned count)
+            {
+                for (unsigned i = 0; i < count; i++)
+                    threads.emplace_back([this] {
+                        for (;;)
+                        {
+                            std::function<void()> job;
+                            {
+                                std::unique_lock l(lock);
+                                cv.wait(l, [this] { return stop || !jobs.empty(); });
+                                if (stop) return;
+                                job = std::move(jobs.front());
+                                jobs.pop_front();
+                            }
+                            job();
+                            pending--;
+                        }
+                    });
+            }
+            void Push(std::function<void()> job)
+            {
+                pending++;
+                {
+                    std::lock_guard l(lock);
+                    jobs.push_back(std::move(job));
+                }
+                cv.notify_one();
+            }
+            void Stop()
+            {
+                {
+                    std::lock_guard l(lock);
+                    stop = true;
+                    jobs.clear();
+                }
+                cv.notify_all();
+                for (auto& th : threads) if (th.joinable()) th.join();
+                threads.clear();
+            }
         };
 
         struct RenderTarget
@@ -120,9 +187,13 @@ namespace wolf::d3d12
             uint8_t* uploadPtr[kFrames] = {};
             uint64_t uploadCursor = 0;
 
-            std::unordered_map<uint64_t, Shader> shaders;
+            std::unordered_map<uint64_t, std::unique_ptr<Shader>> shaders;
             uint64_t activeVs = 0, activePs = 0;
-            std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> psos;
+            std::unordered_map<uint64_t, std::unique_ptr<PsoEntry>> psos;
+            Worker worker;
+            std::atomic<uint64_t> cacheHitsA{ 0 }, compiledA{ 0 }, compileFailuresA{ 0 }, psosFailedA{ 0 };
+            std::atomic<uint64_t> compileUs{ 0 }, psoUs{ 0 };
+            std::atomic<bool> cacheWriteWarned{ false };
             ComPtr<ID3DBlob> rectGs;
 
             std::map<uint64_t, RenderTarget> renderTargets;  // (edram base << 8 | format) / depth keys
@@ -145,7 +216,7 @@ namespace wolf::d3d12
             std::string cacheDir;
             uint64_t draws = 0, skipped = 0, resolves = 0;
             uint32_t frameDraws = 0, frameSkipped = 0, frameResolves = 0;
-            double compileMs = 0, psoMs = 0, textureMs = 0;    // time spent per report period
+            double textureMs = 0;    // time spent converting textures per report period
             uint64_t lastPresentTicks = 0;
             uint32_t bbWidth = 1280, bbHeight = 720;
             ComPtr<IDXGIAdapter3> adapter;
@@ -272,47 +343,75 @@ namespace wolf::d3d12
 
         // ------------------------------------------------------------------ shaders
 
-        ComPtr<ID3DBlob> CompileHlsl(const std::string& hlsl, const char* target, const char* entry)
+        bool ReadBinaryFile(const std::filesystem::path& path, std::vector<char>& out)
+        {
+            FILE* f = _wfopen(path.c_str(), L"rb");
+            if (!f) return false;
+            fseek(f, 0, SEEK_END);
+            long size = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            out.resize(size > 0 ? size_t(size) : 0);
+            size_t got = out.empty() ? 0 : fread(out.data(), 1, out.size(), f);
+            fclose(f);
+            return got == out.size() && !out.empty();
+        }
+
+        bool WriteBinaryFile(const std::filesystem::path& path, const void* data, size_t size)
+        {
+            FILE* f = _wfopen(path.c_str(), L"wb");
+            if (!f) return false;
+            bool ok = fwrite(data, 1, size, f) == size;
+            ok = (fclose(f) == 0) && ok;
+            return ok;
+        }
+
+        std::filesystem::path CachePath(const std::string& hlsl, const char* target, char (&name)[64])
         {
             uint64_t h = Hash(hlsl.data(), hlsl.size(), Hash(target, strlen(target)));
-            char name[64];
             snprintf(name, sizeof(name), "%016llX.cso", (unsigned long long)h);
-            std::filesystem::path cached = std::filesystem::u8path(s->cacheDir) / name;
+            return std::filesystem::u8path(s->cacheDir) / name;
+        }
+
+        ComPtr<ID3DBlob> LoadCachedBlob(const std::string& hlsl, const char* target)
+        {
+            char name[64];
+            std::vector<char> data;
             ComPtr<ID3DBlob> blob;
-            std::error_code ec;
-            if (std::filesystem::exists(cached, ec))
-            {
-                std::ifstream f(cached, std::ios::binary);
-                std::vector<char> data((std::istreambuf_iterator<char>(f)), {});
-                if (!data.empty() && s->createBlob && SUCCEEDED(s->createBlob(data.size(), &blob)))
-                {
-                    memcpy(blob->GetBufferPointer(), data.data(), data.size());
-                    s->stats.cacheHits++;
-                    return blob;
-                }
-            }
+            if (!ReadBinaryFile(CachePath(hlsl, target, name), data)) return nullptr;
+            if (!s->createBlob || FAILED(s->createBlob(data.size(), &blob))) return nullptr;
+            memcpy(blob->GetBufferPointer(), data.data(), data.size());
+            s->cacheHitsA++;
+            return blob;
+        }
+
+        // Thread safe (runs on the worker threads as well).
+        ComPtr<ID3DBlob> CompileHlsl(const std::string& hlsl, const char* target, const char* entry)
+        {
+            if (ComPtr<ID3DBlob> cached = LoadCachedBlob(hlsl, target)) return cached;
             if (!s->compile) return nullptr;
-            ComPtr<ID3DBlob> errors;
-            // Optimising the long translated shaders took seconds each on weak CPUs and stalled the
-            // game in new areas; the driver optimises the bytecode again anyway.
+            char name[64];
+            std::filesystem::path cached = CachePath(hlsl, target, name);
+            ComPtr<ID3DBlob> blob, errors;
+            // Optimising the long translated shaders takes seconds each on weak CPUs; the driver
+            // optimises the bytecode again anyway.
             auto t0 = std::chrono::steady_clock::now();
             HRESULT hr = s->compile(hlsl.data(), hlsl.size(), name, nullptr, nullptr, entry, target,
                                     D3DCOMPILE_SKIP_OPTIMIZATION, 0, &blob, &errors);
-            double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            s->compileMs += ms;
-            if (ms > 250) LOGI("D3D12: compiling %s %s took %.0f ms (%zu bytes HLSL)", target, name, ms, hlsl.size());
+            auto us = uint64_t(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+            s->compileUs += us;
+            if (us > 250000) LOGI("D3D12: compiling %s %s took %llu ms (%zu bytes HLSL)", target, name, (unsigned long long)(us / 1000), hlsl.size());
+            std::error_code ec;
+            std::filesystem::create_directories(std::filesystem::u8path(s->cacheDir), ec);
             if (FAILED(hr))
             {
                 LOGE("Shader compile failed (%s): %s", target, errors ? (const char*)errors->GetBufferPointer() : "?");
-                s->stats.compileFailures++;
-                std::ofstream dbg(std::filesystem::u8path(s->cacheDir) / (std::string(name) + ".failed.hlsl"));
-                dbg << hlsl;
+                s->compileFailuresA++;
+                WriteBinaryFile(std::filesystem::u8path(s->cacheDir) / (std::string(name) + ".failed.hlsl"), hlsl.data(), hlsl.size());
                 return nullptr;
             }
-            s->stats.compiled++;
-            std::filesystem::create_directories(std::filesystem::u8path(s->cacheDir), ec);
-            std::ofstream f(cached, std::ios::binary);
-            f.write((const char*)blob->GetBufferPointer(), std::streamsize(blob->GetBufferSize()));
+            s->compiledA++;
+            if (!WriteBinaryFile(cached, blob->GetBufferPointer(), blob->GetBufferSize()) && !s->cacheWriteWarned.exchange(true))
+                LOGW("D3D12: could not write the shader cache file %s (errno %d)", name, errno);
             return blob;
         }
 
@@ -347,12 +446,22 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             uint64_t h = Hash(words.data(), words.size() * 4, type + 1);
             if (type == 0) s->activeVs = h; else s->activePs = h;
             if (s->shaders.count(h)) return;
-            Shader sh;
-            sh.info = Translate(type == 0 ? ShaderStage::Vertex : ShaderStage::Pixel, words.data(), sizeDwords);
-            if (!sh.info.error.empty()) LOGW("Shader %016llX: %s", (unsigned long long)h, sh.info.error.c_str());
-            sh.blob = CompileHlsl(sh.info.hlsl, type == 0 ? "vs_5_0" : "ps_5_0", "main");
-            sh.ok = sh.blob != nullptr;
+            auto sh = std::make_unique<Shader>();
+            sh->info = Translate(type == 0 ? ShaderStage::Vertex : ShaderStage::Pixel, words.data(), sizeDwords);
+            if (!sh->info.error.empty()) LOGW("Shader %016llX: %s", (unsigned long long)h, sh->info.error.c_str());
+            const char* target = type == 0 ? "vs_5_0" : "ps_5_0";
+            Shader* raw = sh.get();
             s->shaders[h] = std::move(sh);
+            if ((raw->blob = LoadCachedBlob(raw->info.hlsl, target)))
+            {
+                raw->state = 1;
+                return;
+            }
+            s->worker.Push([raw, target] {
+                ComPtr<ID3DBlob> blob = CompileHlsl(raw->info.hlsl, target, "main");
+                raw->blob = blob;
+                raw->state.store(blob ? 1 : 2, std::memory_order_release);
+            });
         }
 
         // ------------------------------------------------------------------ render targets
@@ -685,7 +794,8 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             uint64_t key = Hash(blend, sizeof(blend), Hash(state, sizeof(state), Hash(rtFormats, sizeof(DXGI_FORMAT) * rtCount)));
             key ^= Hash(&s->activeVs, 8) ^ (Hash(&s->activePs, 8) << 1);
             auto it = s->psos.find(key);
-            if (it != s->psos.end()) return it->second.Get();
+            if (it != s->psos.end())
+                return it->second->state.load(std::memory_order_acquire) == 1 ? it->second->pso.Get() : nullptr;
 
             D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
             d.pRootSignature = s->root.Get();
@@ -744,21 +854,29 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             d.DSVFormat = depth ? DXGI_FORMAT_D24_UNORM_S8_UINT : DXGI_FORMAT_UNKNOWN;
             d.SampleDesc.Count = 1;
 
-            ComPtr<ID3D12PipelineState> pso;
-            auto p0 = std::chrono::steady_clock::now();
-            HRESULT psoResult = s->device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso));
-            double psoMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - p0).count();
-            s->psoMs += psoMs;
-            if (psoMs > 250) LOGI("D3D12: pipeline creation took %.0f ms", psoMs);
-            if (FAILED(psoResult))
-            {
-                LOGW("D3D12: pipeline creation failed");
-                s->stats.psosFailed++;
-                s->psos[key] = nullptr;
-                return nullptr;
-            }
-            s->psos[key] = pso;
-            return pso.Get();
+            // created on a worker; the draw is skipped until the pipeline exists
+            auto entry = std::make_unique<PsoEntry>();
+            PsoEntry* e = entry.get();
+            s->psos[key] = std::move(entry);
+            ComPtr<ID3DBlob> vsBlob = vs.blob, psBlob = ps.blob, gsBlob = rectList ? s->rectGs : nullptr;
+            s->worker.Push([d, e, vsBlob, psBlob, gsBlob] {
+                ComPtr<ID3D12PipelineState> pso;
+                auto p0 = std::chrono::steady_clock::now();
+                HRESULT hr = s->device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso));
+                auto us = uint64_t(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - p0).count());
+                s->psoUs += us;
+                if (us > 250000) LOGI("D3D12: pipeline creation took %llu ms", (unsigned long long)(us / 1000));
+                if (FAILED(hr))
+                {
+                    LOGW("D3D12: pipeline creation failed (0x%08X)", unsigned(hr));
+                    s->psosFailedA++;
+                    e->state.store(2, std::memory_order_release);
+                    return;
+                }
+                e->pso = pso;
+                e->state.store(1, std::memory_order_release);
+            });
+            return nullptr;
         }
 
         // ------------------------------------------------------------------ resolves
@@ -889,9 +1007,9 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             if (mode == 0 || numIndices == 0) return;     // kIgnore
 
             auto vsIt = s->shaders.find(s->activeVs), psIt = s->shaders.find(s->activePs);
-            if (vsIt == s->shaders.end() || psIt == s->shaders.end() || !vsIt->second.ok || !psIt->second.ok) { { s->skipped++; s->frameSkipped++; } return; }
-            Shader& vs = vsIt->second;
-            Shader& ps = psIt->second;
+            if (vsIt == s->shaders.end() || psIt == s->shaders.end() || !vsIt->second->Ready() || !psIt->second->Ready()) { { s->skipped++; s->frameSkipped++; } return; }
+            Shader& vs = *vsIt->second;
+            Shader& ps = *psIt->second;
 
             // ---- render targets
             uint32_t surface = Reg(RB_SURFACE_INFO);
@@ -1239,7 +1357,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
                 double frameMs = double(now.QuadPart - s->lastPresentTicks) * 1000.0 / double(freq.QuadPart);
                 if (frameMs > 1500)
                     LOGW("D3D12: slow frame %.0f ms (%u draws, %.0f ms shaders, %.0f ms pipelines, %.0f ms textures so far in this period)",
-                         frameMs, s->frameDraws, s->compileMs, s->psoMs, s->textureMs);
+                         frameMs, s->frameDraws, s->compileUs.load() / 1000.0, s->psoUs.load() / 1000.0, s->textureMs);
                 st.frameMs[st.historyPos] = float(frameMs);
                 st.historyPos = (st.historyPos + 1) % Stats::kHistory;
             }
@@ -1254,7 +1372,12 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             s->frameDraws = s->frameSkipped = s->frameResolves = 0;
             st.shaders = s->shaders.size();
             st.shadersFailed = 0;
-            for (auto& [h, sh] : s->shaders) if (!sh.ok) st.shadersFailed++;
+            for (auto& [h, sh] : s->shaders) if (sh->state.load() == 2) st.shadersFailed++;
+            st.cacheHits = s->cacheHitsA;
+            st.compiled = s->compiledA;
+            st.compileFailures = s->compileFailuresA;
+            st.psosFailed = s->psosFailedA;
+            st.pendingJobs = uint32_t(std::max(0, s->worker.pending.load()));
             st.psos = s->psos.size();
             st.textures = s->textures.size();
             st.renderTargets = s->renderTargets.size();
@@ -1345,12 +1468,12 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             s->frameNumber++;
             if (s->frameNumber % 300 == 0)
                 LOGI("D3D12: %.0f ms compiling shaders, %.0f ms creating pipelines, %.0f ms converting textures since the last report",
-                     s->compileMs, s->psoMs, s->textureMs);
-            if (s->frameNumber % 300 == 0) s->compileMs = s->psoMs = s->textureMs = 0;
+                     s->compileUs.exchange(0) / 1000.0, s->psoUs.exchange(0) / 1000.0, s->textureMs);
+            if (s->frameNumber % 300 == 0) s->textureMs = 0;
             if (s->frameNumber % 300 == 0)
-                LOGI("D3D12: frame %llu, %llu draws, %llu skipped, %zu shaders, %zu pipelines, %zu textures, %zu render targets",
+                LOGI("D3D12: frame %llu, %llu draws, %llu skipped, %zu shaders, %zu pipelines, %zu textures, %zu render targets, %d background jobs",
                      (unsigned long long)s->frameNumber, (unsigned long long)s->draws, (unsigned long long)s->skipped,
-                     s->shaders.size(), s->psos.size(), s->textures.size(), s->renderTargets.size());
+                     s->shaders.size(), s->psos.size(), s->textures.size(), s->renderTargets.size(), s->worker.pending.load());
             if (s->frameNumber % 120 == 0) EvictTextures();
         }
     }
@@ -1517,6 +1640,12 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
         }
         if (!s->compile) LOGW("D3D12: d3dcompiler_47.dll not found, only cached shaders can be used");
         s->rectGs = CompileHlsl(kRectListGs, "gs_5_0", "main");
+        {
+            unsigned cores = std::thread::hardware_concurrency();
+            unsigned workers = cores > 4 ? 3 : cores > 2 ? 2 : 1;
+            s->worker.Start(workers);
+            LOGI("D3D12: %u background compile threads", workers);
+        }
 
         // back buffer views and the present blit
         CreateBackbufferViews();
@@ -1596,6 +1725,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
     bool Init(void* hwnd, const std::string& cacheDir)
     {
         if (InitImpl(hwnd, cacheDir)) return true;
+        if (s) s->worker.Stop();
         delete s;
         s = nullptr;
         LOGW("D3D12 not available - falling back to the status window");
@@ -1605,6 +1735,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
     void Shutdown()
     {
         if (!s) return;
+        s->worker.Stop();
         WaitIdle();
         overlay::Shutdown();
         if (s->fenceEvent) CloseHandle(s->fenceEvent);

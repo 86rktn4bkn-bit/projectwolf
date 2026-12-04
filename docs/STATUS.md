@@ -24,6 +24,13 @@ Behoben: Occlusion Queries (EVENT_WRITE_ZPD → RB_SAMPLE_COUNT_ADDR = Register 
 und Spiegel des physischen Speichers bei 0xC0000000/0xE0000000. Nach dem Laden wartet das Spiel auf
 **A (Enter)** – vorher ist nur ein graues Ladebild zu sehen.
 
+0000. [ ] **Marcos Log 04.12. 01:47:** Shader-Kompilierung 3–4,6 s pro Shader (auch mit SKIP_OPTIMIZATION),
+       Pipeline-Erstellung ~2 s → bis zu 44 s Stillstand. Außerdem wurden die Spiel-Shader **nie in den
+       Cache geschrieben** (in wolfdata/shadercache lagen nur 5 Dateien aus dem ersten Start). Jetzt:
+       Shader + Pipelines werden auf 1–3 Hintergrund-Threads gebaut, Draws bis dahin übersprungen;
+       Cache-Dateien mit _wfopen geschrieben (Fehler wird geloggt). Welt im Level ist einfarbig grün
+       (HUD korrekt) – nächster Renderer-Fehler. Ton: WASAPI startet, aber 0 Frames mit Ton (auch im
+       Ladebildschirm, unter Linux dort Pegel 0,8) – prüfen.
 000. [ ] **Ruckler/Stillstand im Level unter Windows** (Marcos Log 04.12. 01:39, noch mit Zwischen-EXE): Level
        läuft, HUD sichtbar, Welt schwarz/dunkelgrün; Spiel stand 8–32 s am Stück („idSessionLocal::Pump was not
        called“), unter Linux ohne Renderer dagegen 60 FPS → Renderer ist der Flaschenhals. Verdacht:

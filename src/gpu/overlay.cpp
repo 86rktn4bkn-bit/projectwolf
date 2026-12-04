@@ -429,6 +429,7 @@ namespace wolf::overlay
             ImGui::Text("Shader: %zu (%zu fehlgeschlagen)   Pipelines: %zu (%zu fehlgeschlagen)", st.shaders, st.shadersFailed, st.psos, st.psosFailed);
             ImGui::Text("Texturen: %zu   Render Targets: %zu   Resolve-Ziele: %zu", st.textures, st.renderTargets, st.resolvedTextures);
             ImGui::Text("Textur-Aktualisierungen: %llu", (unsigned long long)st.textureUpdates);
+            ImGui::Text("Hintergrund-Jobs (Shader/Pipelines): %u", st.pendingJobs);
             ImGui::Text("CPU-Deskriptoren: %u", st.cpuViews);
             if (st.debugLayer)
             {
