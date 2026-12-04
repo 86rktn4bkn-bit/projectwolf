@@ -760,7 +760,11 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             dstLoc.SubresourceIndex = face * tex.levels + level;
             D3D12_BOX box{ 0, 0, 0, w, h, 1 };
-            s->list->CopyTextureRegion(&dstLoc, bx * bs, by * bs, 0, &src, &box);
+            // Block-compressed levels smaller than 4x4 (mip tails): a box would reach past the
+            // subresource, which D3D12 rejects (Close fails -> device removed, INVALID_CALL);
+            // without a box the whole 4x4 footprint is copied, which is allowed.
+            bool tinyBc = bc && bx == 0 && by == 0 && (lw < 4 || lh < 4);
+            s->list->CopyTextureRegion(&dstLoc, bx * bs, by * bs, 0, &src, tinyBc ? nullptr : &box);
             return true;
         }
 
@@ -1645,9 +1649,20 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
         void SubmitFrame(bool present)
         {
             if (!s->recording) return;
-            s->list->Close();
-            ID3D12CommandList* lists[] = { s->list.Get() };
-            s->queue->ExecuteCommandLists(1, lists);
+            // A list that recorded an invalid call fails to close; executing it would remove the device.
+            HRESULT closed = s->list->Close();
+            if (FAILED(closed))
+            {
+                static int reported = 0;
+                if (reported++ < 10)
+                    LOGE("D3D12: command list rejected (Close 0x%08X) - frame dropped (%u draws, %u resolves); please send this log",
+                         unsigned(closed), s->frameDraws, s->frameResolves);
+            }
+            else
+            {
+                ID3D12CommandList* lists[] = { s->list.Get() };
+                s->queue->ExecuteCommandLists(1, lists);
+            }
             if (present)
             {
                 HRESULT hr = s->swapchain->Present(0, 0);

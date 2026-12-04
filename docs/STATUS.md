@@ -1,6 +1,6 @@
 # Status / Übergabe
 
-_Letzte Aktualisierung: 04.12.2026, 22:30_
+_Letzte Aktualisierung: 04.12.2026, 22:10_
 
 ## Kurzfassung
 
@@ -24,6 +24,24 @@ Behoben: Occlusion Queries (EVENT_WRITE_ZPD → RB_SAMPLE_COUNT_ADDR = Register 
 und Spiegel des physischen Speichers bei 0xC0000000/0xE0000000. Nach dem Laden wartet das Spiel auf
 **A (Enter)** – vorher ist nur ein graues Ladebild zu sehen.
 
+00000000000. [ ] **Stand 04.12. ~22:10 – HIER WEITERMACHEN (zuerst lesen):**
+       - **Marcos Log 22:01 (EXE b3d8341):** Device removed (0x887A0001) jetzt **sofort beim ersten Bild im Level**
+         (vorher erst nach ~55 s), DRED: keine Breadcrumbs, kein Page-Fault → keine GPU-Hängung, sondern ein vom
+         Runtime abgewiesener Aufruf. Verdacht: neuer `UploadTextureRegion` kopierte BC-Mips < 4x4 mit Box (alter
+         Code nahm dort `nullptr`) – behoben (`tinyBc`). Prüfer war dort zu großzügig – verschärft. Linux-Prüfer
+         fand den Fall im Linux-Ablauf nicht (andere Texturen als bei Marco über das Menü) → **nicht bewiesen**.
+         Neu: `Close()`-Ergebnis wird geprüft, abgewiesene Listen werden nicht ausgeführt (Bild verworfen, Log
+         „command list rejected“) → Gerät bleibt erhalten. EXE mit diesen Änderungen an Marco geschickt.
+         Nächster Schritt: Marcos nächstes Log: „command list rejected“? Wenn ja: Ursache eingrenzen (z. B.
+         Close nach jedem Upload/Draw testweise, nur bei `WOLF_D3D12_BISECT=1`). Wenn weiter Device removed ohne
+         Breadcrumbs: Agility-SDK-Debug-Layer (D3D12SDKLayers.dll) mitliefern.
+       - **Einfarbige Welt, zweite Ursache:** Soft-Renderer-Pixel-Trace (`WOLF_SOFT_PIXEL=800,450`, jetzt auch mit
+         Dreiecks-Eckwerten) zeigt: Welt-Draws (PS 25 Instr., Texturen 2048x2048 fmt 20 + 2048x512 fmt 18 + 2x 16x16
+         fmt 2) bekommen **Interpolanten = 0** an allen drei Eckpunkten des Dreiecks (o0 = (0,0)). Ein VS-Trace
+         (`WOLF_SOFT_VTRACE_PSN=25`, neuer Auslöser: erster Draw mit 25-Instr.-PS) zeigt aber für die ersten
+         Vertices o0 = 0.51/0.0077 (16_16-Texcoords, fmt 25, ok). Klären: welche Vertices hat das Dreieck am Pixel
+         (Index, vfetch-Adresse), stimmt der Index-Pfad / zweiter Stream / `VGT_INDX_OFFSET`?
+       - Linux-Läufe: Test mit 2 Kernen bleibt ohne Renderer ~140 s nach Start stehen (s. unten).
 0000000000. [ ] **Stand 04.12. ~22:30 – HIER WEITERMACHEN** (neue Sitzung, alles unter Linux geprüft):
        - **`src/ppc/ppc_overrides.h` fehlte im Repo** (`.gitignore` hatte `ppc/` → auch `src/ppc/` ignoriert). Neu
          geschrieben (indirekte Aufrufe über `WolfIndirectCall`), `.gitignore` auf `/ppc/` korrigiert. Ohne die Datei

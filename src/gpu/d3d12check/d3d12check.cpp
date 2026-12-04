@@ -886,7 +886,12 @@ namespace wolf::d3d12check
                 if (al > 1 && (sl % al || st % al || (sr % al && sr != sw) || (sb % al && sb != sh)))
                 { Error("COPY_BOX_ALIGNMENT", "block-compressed box %u,%u - %u,%u not block aligned (source %ux%u)", sl, st, sr, sb, sw, sh); Fail("BC box alignment"); }
                 uint32_t cw = sr - sl, ch = sb - st, cd = sbk - sf;
-                if (dx + cw > alignUp(dw) || dy + ch > alignUp(dh) || dz + cd > ddp)
+                // With an explicit box the region must stay inside the destination subresource; block
+                // formats may round up to the block size only where the subresource is at least one
+                // block wide/high (a 4x4 box into a 2x2 BC mip is rejected by D3D12). Without a box the
+                // whole footprint is copied, which D3D12 allows for small BC mips.
+                auto limit = [&](uint32_t v) { return box && v < al ? v : alignUp(v); };
+                if (dx + cw > limit(dw) || dy + ch > limit(dh) || dz + cd > ddp)
                 {
                     Error("COPY_OUTSIDE_DEST", "copy of %ux%u to %u,%u exceeds destination %ux%u (%s)", cw, ch, dx, dy, dw, dh, d->Describe().c_str());
                     Fail("copy outside destination");

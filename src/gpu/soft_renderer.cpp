@@ -1300,6 +1300,8 @@ namespace wolf::soft
                     {
                         LOGI("Trace pixel %d,%d: draw %u PS %zu instr, z %.6f, interp0 %.4f %.4f %.4f %.4f interp1 %.4f %.4f %.4f %.4f", x, y, s.draws,
                              d.ps->words.size() / 3, z, inv.r[0][0], inv.r[0][1], inv.r[0][2], inv.r[0][3], inv.r[1][0], inv.r[1][1], inv.r[1][2], inv.r[1][3]);
+                        LOGI("  triangle o0: (%g %g) (%g %g) (%g %g)  bary %.3f %.3f %.3f  paramGen %u", a.o[0][0], a.o[0][1], b.o[0][0], b.o[0][1],
+                             c.o[0][0], c.o[0][1], l0, l1, l2, d.paramGen);
                         for (int ti = 0; ti < 32; ti++)
                             if (d.pk.tex[ti].tex)
                             {
@@ -1632,6 +1634,10 @@ namespace wolf::soft
                 inv.k = &d->vk;
                 inv.opos = Make(0, 0, 0, 1);
                 inv.r[0][0] = float(i + indexOffset);
+                // WOLF_SOFT_VTRACE=<draw>, or WOLF_SOFT_VTRACE_PSN=<n>: first draw whose pixel shader has n instructions
+                static const int tracePsn = getenv("WOLF_SOFT_VTRACE_PSN") ? atoi(getenv("WOLF_SOFT_VTRACE_PSN")) : -1;
+                if (tracePsn > 0 && g_vtraceDraw < 0 && int(d->ps->words.size() / 3) == tracePsn && s.frameIndex == s.framesWanted - 1)
+                { g_vtraceDraw = int(s.draws + 1); g_vtraceLeft = 2; }
                 bool trace = int(s.draws + 1) == g_vtraceDraw && g_vtraceLeft > 0 && s.frameIndex == s.framesWanted - 1;
                 if (!trace && g_vtraceLeft > 0 && int(s.draws + 1) == g_vtraceDraw) trace = false;
                 int saved = g_vtraceLeft;
@@ -1640,7 +1646,9 @@ namespace wolf::soft
                 inv.Run();
                 if (trace)
                 {
-                    LOGI("  -> opos %g %g %g %g o0 %g %g %g %g", inv.opos[0], inv.opos[1], inv.opos[2], inv.opos[3], inv.o[0][0], inv.o[0][1], inv.o[0][2], inv.o[0][3]);
+                    LOGI("  -> opos %g %g %g %g o0 %g %g %g %g o1 %g %g %g %g o2 %g %g %g %g", inv.opos[0], inv.opos[1], inv.opos[2], inv.opos[3],
+                         inv.o[0][0], inv.o[0][1], inv.o[0][2], inv.o[0][3], inv.o[1][0], inv.o[1][1], inv.o[1][2], inv.o[1][3],
+                         inv.o[2][0], inv.o[2][1], inv.o[2][2], inv.o[2][3]);
                     for (int ci = 0; ci < 8; ci++)
                     {
                         const float* cc = &d->vk.c[ci * 4];
