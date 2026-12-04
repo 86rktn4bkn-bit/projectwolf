@@ -24,6 +24,12 @@ Behoben: Occlusion Queries (EVENT_WRITE_ZPD → RB_SAMPLE_COUNT_ADDR = Register 
 und Spiegel des physischen Speichers bei 0xC0000000/0xE0000000. Nach dem Laden wartet das Spiel auf
 **A (Enter)** – vorher ist nur ein graues Ladebild zu sehen.
 
+00000000. [ ] **Marcos Test 04.12. 20:15 (Log 0ca774b1 + Video):** Intro läuft mit Ton (1–2 Aussetzer), im Zug
+       wieder Farbbänder/grün, nach 146 s **Device removed (0x887A0005, Grund 0x887A0001 = INVALID_CALL)**,
+       danach schwarz. Kurz davor „pipeline creation failed“ (Folge, nicht Ursache). Jetzt: Tiefen-Resolve in D3D12
+       (Commit 8763bfe, Tiefenziele typeless, Kopie per Blit nach R32_FLOAT). **Nächster Schritt:** Marco soll mit
+       D3D12-Debug-Layer starten (Windows „Optionale Features → Grafiktools“ installieren, dann WOLF_D3D12_DEBUG=1)
+       → Log zeigt den ungültigen Aufruf. Frage DX11/Vulkan: Grün/Bänder sind keine API-Frage (Logik ist gleich).
 0000000. [ ] **Stand 04.12. ~20:30 (Commit 095e8f7, EXE an Marco):** (a) **Umgekehrte Tiefe**: das Spiel setzt
        ZSCALE -1/ZOFFSET 1 mit GREATER-Test; wir hatten den Bereich sortiert → Himmel lag vor allem. Jetzt z in der
        Position gespiegelt → Welt-Geometrie (Masten, Oberleitung, Gleise, Landschaft) sichtbar. (b) **Mip-Stufen**
