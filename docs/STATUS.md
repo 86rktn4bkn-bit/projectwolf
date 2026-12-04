@@ -24,6 +24,12 @@ Behoben: Occlusion Queries (EVENT_WRITE_ZPD → RB_SAMPLE_COUNT_ADDR = Register 
 und Spiegel des physischen Speichers bei 0xC0000000/0xE0000000. Nach dem Laden wartet das Spiel auf
 **A (Enter)** – vorher ist nur ein graues Ladebild zu sehen.
 
+000. [ ] **Ruckler/Stillstand im Level unter Windows** (Marcos Log 04.12. 01:39, noch mit Zwischen-EXE): Level
+       läuft, HUD sichtbar, Welt schwarz/dunkelgrün; Spiel stand 8–32 s am Stück („idSessionLocal::Pump was not
+       called“), unter Linux ohne Renderer dagegen 60 FPS → Renderer ist der Flaschenhals. Verdacht:
+       D3DCompile der langen übersetzten Shader (30 neue Shader im Level). Jetzt D3DCOMPILE_SKIP_OPTIMIZATION,
+       Zeitmessung („compiling … took“, „slow frame … ms“, „ms compiling shaders / creating pipelines /
+       converting textures“). Beim zweiten Start kommen die Shader aus wolfdata/shadercache.
 00. [ ] **XMA-Dekodierung für Ton im Level**: Im Ladebildschirm kommt Ton aus XAudio (ohne XMA, Spitzenpegel
        bis 0,8), im Level legt das Spiel 34–46 XMA-Kontexte an (XMACreateContext) und alles bleibt still.
        Nötig: XMA-Register im MMIO-Fenster (0x7FEA0000, Kick/Clear/Disable) pollen, Kontexte

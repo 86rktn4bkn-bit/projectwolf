@@ -39,6 +39,7 @@
 #include <fstream>
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 
 using Microsoft::WRL::ComPtr;
 using namespace wolf::xenos;
@@ -144,6 +145,7 @@ namespace wolf::d3d12
             std::string cacheDir;
             uint64_t draws = 0, skipped = 0, resolves = 0;
             uint32_t frameDraws = 0, frameSkipped = 0, frameResolves = 0;
+            double compileMs = 0, psoMs = 0, textureMs = 0;    // time spent per report period
             uint64_t lastPresentTicks = 0;
             uint32_t bbWidth = 1280, bbHeight = 720;
             ComPtr<IDXGIAdapter3> adapter;
@@ -291,8 +293,14 @@ namespace wolf::d3d12
             }
             if (!s->compile) return nullptr;
             ComPtr<ID3DBlob> errors;
+            // Optimising the long translated shaders took seconds each on weak CPUs and stalled the
+            // game in new areas; the driver optimises the bytecode again anyway.
+            auto t0 = std::chrono::steady_clock::now();
             HRESULT hr = s->compile(hlsl.data(), hlsl.size(), name, nullptr, nullptr, entry, target,
-                                    D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &blob, &errors);
+                                    D3DCOMPILE_SKIP_OPTIMIZATION, 0, &blob, &errors);
+            double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            s->compileMs += ms;
+            if (ms > 250) LOGI("D3D12: compiling %s %s took %.0f ms (%zu bytes HLSL)", target, name, ms, hlsl.size());
             if (FAILED(hr))
             {
                 LOGE("Shader compile failed (%s): %s", target, errors ? (const char*)errors->GetBufferPointer() : "?");
@@ -485,7 +493,10 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             bool bc = BlockSize(t.format) == 4;
             for (uint32_t face = 0; face < tex.faces; face++)
             {
-                if (!ConvertTexture(t, g_base + kPhysicalHeapBase, face, hf, pixels, rowPitch)) return false;
+                auto c0 = std::chrono::steady_clock::now();
+                bool converted = ConvertTexture(t, g_base + kPhysicalHeapBase, face, hf, pixels, rowPitch);
+                s->textureMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+                if (!converted) return false;
                 uint32_t rows = uint32_t(pixels.size() / rowPitch);
                 uint32_t alignedPitch = (rowPitch + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
                 uint64_t off;
@@ -734,7 +745,12 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             d.SampleDesc.Count = 1;
 
             ComPtr<ID3D12PipelineState> pso;
-            if (FAILED(s->device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso))))
+            auto p0 = std::chrono::steady_clock::now();
+            HRESULT psoResult = s->device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso));
+            double psoMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - p0).count();
+            s->psoMs += psoMs;
+            if (psoMs > 250) LOGI("D3D12: pipeline creation took %.0f ms", psoMs);
+            if (FAILED(psoResult))
             {
                 LOGW("D3D12: pipeline creation failed");
                 s->stats.psosFailed++;
@@ -1220,7 +1236,11 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             QueryPerformanceFrequency(&freq);
             if (s->lastPresentTicks)
             {
-                st.frameMs[st.historyPos] = float(double(now.QuadPart - s->lastPresentTicks) * 1000.0 / double(freq.QuadPart));
+                double frameMs = double(now.QuadPart - s->lastPresentTicks) * 1000.0 / double(freq.QuadPart);
+                if (frameMs > 1500)
+                    LOGW("D3D12: slow frame %.0f ms (%u draws, %.0f ms shaders, %.0f ms pipelines, %.0f ms textures so far in this period)",
+                         frameMs, s->frameDraws, s->compileMs, s->psoMs, s->textureMs);
+                st.frameMs[st.historyPos] = float(frameMs);
                 st.historyPos = (st.historyPos + 1) % Stats::kHistory;
             }
             s->lastPresentTicks = uint64_t(now.QuadPart);
@@ -1323,6 +1343,10 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             SubmitFrame(true);
 
             s->frameNumber++;
+            if (s->frameNumber % 300 == 0)
+                LOGI("D3D12: %.0f ms compiling shaders, %.0f ms creating pipelines, %.0f ms converting textures since the last report",
+                     s->compileMs, s->psoMs, s->textureMs);
+            if (s->frameNumber % 300 == 0) s->compileMs = s->psoMs = s->textureMs = 0;
             if (s->frameNumber % 300 == 0)
                 LOGI("D3D12: frame %llu, %llu draws, %llu skipped, %zu shaders, %zu pipelines, %zu textures, %zu render targets",
                      (unsigned long long)s->frameNumber, (unsigned long long)s->draws, (unsigned long long)s->skipped,
