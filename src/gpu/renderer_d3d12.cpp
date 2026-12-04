@@ -156,6 +156,7 @@ namespace wolf::d3d12
             uint64_t lastCheckFrame = ~0ull;
             uint32_t faces = 1;
             uint32_t levels = 1;
+            D3D12_CPU_DESCRIPTOR_HANDLE rtv{};   // depth copies are drawn into
         };
 
         struct State
@@ -220,6 +221,7 @@ namespace wolf::d3d12
             std::vector<std::pair<uint32_t, uint32_t>> uploadedRanges;   // shared memory copied this frame
             ComPtr<ID3D12RootSignature> blitRoot;
             ComPtr<ID3D12PipelineState> blitPso;
+            ComPtr<ID3D12PipelineState> depthCopyPso;   // depth target -> R32_FLOAT texture
 
             pD3DCompile compile = nullptr;
             HRESULT (WINAPI* createBlob)(SIZE_T, ID3DBlob**) = nullptr;
@@ -539,14 +541,25 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             clear.Format = fmt;
             if (depth) clear.DepthStencil.Depth = 1.0f;
             rt.state = depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
-            rt.res = CreateTexture(fmt, rt.width, rt.height, 1, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            // depth targets are typeless so the post passes can read depth (resolve with src 4)
+            rt.res = CreateTexture(depth ? DXGI_FORMAT_R24G8_TYPELESS : fmt, rt.width, rt.height, 1, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                                    depth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, rt.state, &clear);
             if (!rt.res) return nullptr;
             if (depth)
             {
                 rt.rtv = s->dsvHeap->GetCPUDescriptorHandleForHeapStart();
                 rt.rtv.ptr += size_t(s->dsvCount++ % 256) * s->dsvSize;
-                s->device->CreateDepthStencilView(rt.res.Get(), nullptr, rt.rtv);
+                D3D12_DEPTH_STENCIL_VIEW_DESC dv{};
+                dv.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+                dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+                s->device->CreateDepthStencilView(rt.res.Get(), &dv, rt.rtv);
+                D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+                sv.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+                sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                sv.Texture2D.MipLevels = 1;
+                rt.srv = CpuView();
+                s->device->CreateShaderResourceView(rt.res.Get(), &sv, rt.srv);
             }
             else
             {
@@ -950,6 +963,65 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             uint32_t dw = destPitch & 0x3FFF, dh = (destPitch >> 16) & 0x3FFF;
             uint32_t colorInfo = Reg(src == 0 ? RB_COLOR_INFO : src == 1 ? RB_COLOR1_INFO : src == 2 ? RB_COLOR2_INFO : RB_COLOR3_INFO);
             uint32_t copyCommand = (copyControl >> 20) & 3;
+            // destination size is given in 4x4 blocks for block formats (depth copies as k_DXT4_5)
+            uint32_t destFormat = (Reg(RB_COPY_DEST_INFO) >> 7) & 0x3F;
+            if (BlockSize(destFormat) == 4) { dw *= 4; dh *= 4; }
+
+            if (src == 4 && copyCommand != 3 && dw && dh && s->depthCopyPso)
+            {
+                uint32_t depthInfo = Reg(RB_DEPTH_INFO);
+                RenderTarget* ds = GetRenderTarget(depthInfo & 0xFFF, 0, std::max(pitch, dw), std::max<uint32_t>(dh, 16), true);
+                if (ds && s->viewCursor + 1 <= (s->frame + 1) * kViewDescriptorsPerFrame)
+                {
+                    Texture& out = s->resolved[destBase];
+                    const D3D12_RESOURCE_STATES readState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                    if (!out.res || out.width != dw || out.height != dh || out.format != DXGI_FORMAT_R32_FLOAT)
+                    {
+                        if (out.res)
+                        {
+                            s->graveyard[s->frame].push_back(out.res);
+                            s->freeViews.push_back(out.srv);
+                        }
+                        out = Texture{};
+                        out.res = CreateTexture(DXGI_FORMAT_R32_FLOAT, dw, dh, 1, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                        out.width = dw;
+                        out.height = dh;
+                        out.format = DXGI_FORMAT_R32_FLOAT;
+                        out.srv = CpuView();
+                        s->device->CreateShaderResourceView(out.res.Get(), nullptr, out.srv);
+                        out.rtv = s->rtvHeap->GetCPUDescriptorHandleForHeapStart();
+                        out.rtv.ptr += size_t(2 + s->rtvCount++ % 1000) * s->rtvSize;
+                        s->device->CreateRenderTargetView(out.res.Get(), nullptr, out.rtv);
+                    }
+                    else Barrier(out.res.Get(), readState, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    if (out.res)
+                    {
+                        Transition(ds, readState);
+                        D3D12_CPU_DESCRIPTOR_HANDLE dst = s->viewHeap->GetCPUDescriptorHandleForHeapStart();
+                        dst.ptr += size_t(s->viewCursor) * s->viewSize;
+                        D3D12_GPU_DESCRIPTOR_HANDLE gpu = s->viewHeap->GetGPUDescriptorHandleForHeapStart();
+                        gpu.ptr += uint64_t(s->viewCursor) * s->viewSize;
+                        s->viewCursor++;
+                        s->device->CopyDescriptorsSimple(1, dst, ds->srv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                        s->list->OMSetRenderTargets(1, &out.rtv, FALSE, nullptr);
+                        s->list->SetGraphicsRootSignature(s->blitRoot.Get());
+                        s->list->SetPipelineState(s->depthCopyPso.Get());
+                        s->list->SetGraphicsRootDescriptorTable(0, gpu);
+                        float one[4] = { 1, 1, 0, 0 };
+                        s->list->SetGraphicsRoot32BitConstants(1, 4, one, 0);
+                        D3D12_VIEWPORT vp{ 0, 0, float(dw), float(dh), 0, 1 };
+                        D3D12_RECT sc{ 0, 0, LONG(dw), LONG(dh) };
+                        s->list->RSSetViewports(1, &vp);
+                        s->list->RSSetScissorRects(1, &sc);
+                        s->list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        s->list->DrawInstanced(3, 1, 0, 0);
+                        Barrier(out.res.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, readState);
+                        Transition(ds, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                        s->list->SetGraphicsRootSignature(s->root.Get());
+                    }
+                }
+            }
 
             if (src < 4 && copyCommand != 3 && dw && dh)
             {
@@ -1787,6 +1859,34 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
                 s->device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&s->blitPso));
             }
             if (!s->blitPso) LOGW("D3D12: present blit pipeline missing");
+            const char* depthSrc =
+                "Texture2D<float> t : register(t0);\n"
+                "float4 vs(uint id : SV_VertexID) : SV_Position { float2 uv = float2((id << 1) & 2, id & 2); return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); }\n"
+                "float ps(float4 pos : SV_Position) : SV_Target { return t.Load(int3(pos.xy, 0)); }\n";
+            ComPtr<ID3DBlob> dvs = CompileHlsl(depthSrc, "vs_5_0", "vs"), dps = CompileHlsl(depthSrc, "ps_5_0", "ps");
+            if (dvs && dps && s->blitRoot)
+            {
+                D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+                pd.pRootSignature = s->blitRoot.Get();
+                pd.VS = { dvs->GetBufferPointer(), dvs->GetBufferSize() };
+                pd.PS = { dps->GetBufferPointer(), dps->GetBufferSize() };
+                pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                pd.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
+                pd.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_ZERO;
+                pd.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+                pd.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+                pd.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ZERO;
+                pd.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+                pd.SampleMask = UINT_MAX;
+                pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+                pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+                pd.NumRenderTargets = 1;
+                pd.RTVFormats[0] = DXGI_FORMAT_R32_FLOAT;
+                pd.SampleDesc.Count = 1;
+                s->device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&s->depthCopyPso));
+            }
+            if (!s->depthCopyPso) LOGW("D3D12: depth copy pipeline missing");
         }
 
         LOGI("D3D12 renderer ready (%ux%u)", s->bbWidth, s->bbHeight);
