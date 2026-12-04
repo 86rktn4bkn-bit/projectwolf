@@ -1,6 +1,6 @@
 # Status / Übergabe
 
-_Letzte Aktualisierung: 04.12.2026, 01:05_
+_Letzte Aktualisierung: 04.12.2026, 02:00_
 
 ## Kurzfassung
 
@@ -19,6 +19,21 @@ _Letzte Aktualisierung: 04.12.2026, 01:05_
 
 ## Hier weitermachen
 
+**Stand 04.12.2026 nachts:** Level c03p3 lädt und läuft (Linux headless 60 FPS, ~300 Draws/Bild).
+Behoben: Occlusion Queries (EVENT_WRITE_ZPD → RB_SAMPLE_COUNT_ADDR = Register 0x2325, Marker 0xFFFFFEED)
+und Spiegel des physischen Speichers bei 0xC0000000/0xE0000000. Nach dem Laden wartet das Spiel auf
+**A (Enter)** – vorher ist nur ein graues Ladebild zu sehen.
+
+00. [ ] **XMA-Dekodierung für Ton im Level**: Im Ladebildschirm kommt Ton aus XAudio (ohne XMA, Spitzenpegel
+       bis 0,8), im Level legt das Spiel 34–46 XMA-Kontexte an (XMACreateContext) und alles bleibt still.
+       Nötig: XMA-Register im MMIO-Fenster (0x7FEA0000, Kick/Clear/Disable) pollen, Kontexte
+       (64 Byte in physischem Speicher) lesen, XMA2-Pakete dekodieren (FFmpeg xma2/wmapro, LGPL) und
+       PCM in den Ausgabepuffer schreiben. Tonausgabe selbst (WASAPI, 6→2 Kanäle) ist fertig.
+01. [ ] Mip-Stufen hochladen (Virtual-Texture-Seitentabelle `_vmtrpagetable` hat 10 Mips, RGB565).
+       Textur-Zählung im Level (WOLF_TEX_CENSUS=1): nur Formate 2, 4, 6, 18, 20, 36 – alle unterstützt.
+02. [ ] Linux-Test-Rezept: `WOLF_AUTOPAD="30:start 34:a 104:a" projectwolf --headless --args "+wait 2400 +devmap game/wolf/c03/c03p3"`
+       (Start im Titelbild, A für den Profil-Dialog, `wait` verzögert devmap bis ein Benutzer angemeldet ist,
+       A bei 104 s schließt den Ladebildschirm). Mit gdb `thread apply all bt` findet man Hänger.
 0a. [ ] **Konsolen-Injektion geht noch nicht** (F5, Overlay-Konsole, Map-Loader): Das Spiel holt die
        Keystrokes ab (WOLF_TRACE_KEYS=1 zeigt sie), reagiert aber nicht – VK_OEM_3 öffnet die Konsole
        offenbar nicht. Tastatur-Ring: Objekt 0x836DA2B8 (vtable 0x822798B8), Thread-Funktion sub_829E59F8
