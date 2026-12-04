@@ -582,6 +582,12 @@ namespace wolf::soft
             float texInvW[32], texInvH[32];
         };
 
+        int g_traceX = -1, g_traceY = -1;
+        uint32_t g_triIn = 0, g_triCulled = 0, g_triOff = 0, g_depthFail = 0;
+        bool g_tracing = false;
+        int g_vtraceDraw = -1;
+        int g_vtraceLeft = 0;
+
         struct Invocation
         {
             const ShaderEntry* sh = nullptr;
@@ -937,6 +943,9 @@ namespace wolf::soft
                     uint32_t d0 = Reg(SHADER_CONSTANT_FETCH_00_0 + slot * 2), d1 = Reg(SHADER_CONSTANT_FETCH_00_0 + slot * 2 + 1);
                     uint32_t addr = (d0 & 0xFFFFFFFC) + (vi * stride + uint32_t(offset)) * 4;
                     f = VFetch(addr, d1 & 3, format, isSigned, !isInt, exp);
+                    if (g_vtraceLeft > 0)
+                        LOGI("  vfetch slot %u (const %08X %08X) vi %u stride %u off %d fmt %u addr %08X -> %g %g %g %g", slot, d0, d1, vi, stride,
+                             offset, format, addr, f[0], f[1], f[2], f[3]);
                 }
                 else if (op == 1)
                 {
@@ -972,6 +981,9 @@ namespace wolf::soft
                     {
                         float u = tc[0] + ox * b.invW, v = dim == 0 ? 0.5f : tc[1] + oy * b.invH;
                         f = Sample2D(b, 0, u, v);
+                        if (g_tracing)
+                            LOGI("  tfetch slot %u uv %.5f %.5f -> %.4f %.4f %.4f %.4f (tex %ux%u%s)", slot, u, v, f[0], f[1], f[2], f[3],
+                                 b.tex->width, b.tex->height, b.resolvedTex ? " resolved" : "");
                     }
                 }
                 else
@@ -1156,15 +1168,16 @@ namespace wolf::soft
                 sz[i] = d.vp.minZ + nz * (d.vp.maxZ - d.vp.minZ);
             }
             float area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
-            if (area == 0 || !std::isfinite(area)) return;
+            g_triIn++;
+            if (area == 0 || !std::isfinite(area)) { g_triCulled++; return; }
             bool front = d.frontCcw ? area < 0 : area > 0;
-            if (cullable && ((d.cull == 1 && front) || (d.cull == 2 && !front))) return;
+            if (cullable && ((d.cull == 1 && front) || (d.cull == 2 && !front))) { g_triCulled++; return; }
 
             int minX = std::max(d.scL, int(std::floor(std::min({ sx[0], sx[1], sx[2] }))));
             int maxX = std::min(d.scR - 1, int(std::ceil(std::max({ sx[0], sx[1], sx[2] }))));
             int minY = std::max(d.scT, int(std::floor(std::min({ sy[0], sy[1], sy[2] }))));
             int maxY = std::min(d.scB - 1, int(std::ceil(std::max({ sy[0], sy[1], sy[2] }))));
-            if (minX > maxX || minY > maxY) return;
+            if (minX > maxX || minY > maxY) { g_triOff++; return; }
 
             // edge functions oriented so that inside is positive
             float sign = area > 0 ? 1.0f : -1.0f;
@@ -1198,7 +1211,7 @@ namespace wolf::soft
                     float* dp = d.ds ? &d.ds->data[size_t(y) * d.ds->width + x] : nullptr;
                     bool depthEnabled = dp && (d.depthCtl & 2);
                     uint32_t func = (d.depthCtl >> 4) & 7;
-                    if (depthEnabled && !late && !DepthPass(func, z, *dp)) continue;
+                    if (depthEnabled && !late && !DepthPass(func, z, *dp)) { g_depthFail++; continue; }
 
                     // perspective correct interpolation
                     float p0 = l0 * iw[0], p1 = l1 * iw[1], p2 = l2 * iw[2];
@@ -1211,7 +1224,25 @@ namespace wolf::soft
                     for (int i = 0; i < 16; i++)
                         for (int cc = 0; cc < 4; cc++) inv.r[i][cc] = a.o[i][cc] * p0 + b.o[i][cc] * p1 + c.o[i][cc] * p2;
                     if (d.paramGen < 64) inv.r[d.paramGen] = Make(front ? float(x) : -float(x), float(y), 0, 0);
+                    g_tracing = (x == g_traceX && y == g_traceY);
+                    if (g_tracing)
+                    {
+                        LOGI("Trace pixel %d,%d: draw %u PS %zu instr, z %.6f, interp0 %.4f %.4f %.4f %.4f interp1 %.4f %.4f %.4f %.4f", x, y, s.draws,
+                             d.ps->words.size() / 3, z, inv.r[0][0], inv.r[0][1], inv.r[0][2], inv.r[0][3], inv.r[1][0], inv.r[1][1], inv.r[1][2], inv.r[1][3]);
+                        for (int ti = 0; ti < 32; ti++)
+                            if (d.pk.tex[ti].tex)
+                            {
+                                uint32_t f6[6];
+                                for (int k = 0; k < 6; k++) f6[k] = Reg(SHADER_CONSTANT_FETCH_00_0 + ti * 6 + k);
+                                TextureInfo ti2 = ParseTextureFetch(f6);
+                                LOGI("  slot %d: %08X %ux%u fmt %u tiled %d mips %u-%u mipaddr %08X packed %d", ti, ti2.baseAddress, ti2.width, ti2.height,
+                                     ti2.format, ti2.tiled, ti2.mipMinLevel, ti2.mipMaxLevel, ti2.mipAddress, ti2.packedMips);
+                            }
+                    }
                     inv.Run();
+                    if (g_tracing)
+                        LOGI("  -> killed %d color %.4f %.4f %.4f %.4f", inv.killed, inv.oc[0][0], inv.oc[0][1], inv.oc[0][2], inv.oc[0][3]);
+                    g_tracing = false;
                     if (inv.killed) continue;
                     float zz = d.ps->info.writesDepth ? Sat(inv.odepth) : z;
                     if (depthEnabled && late && !DepthPass(func, zz, *dp)) continue;
@@ -1460,6 +1491,7 @@ namespace wolf::soft
                 ndcScale[0] = xs < 0 ? -1.0f : 1.0f;
                 ndcScale[1] = ys < 0 ? 1.0f : -1.0f;
             }
+            if (zs < 0.0f) { ndcScale[2] = -1.0f; ndcOffset[2] = 1.0f; }   // reversed depth (see renderer_d3d12.cpp)
             d->vp.minZ = std::clamp(zo, 0.0f, 1.0f);
             d->vp.maxZ = std::clamp(zo + zs, 0.0f, 1.0f);
             if (d->vp.maxZ < d->vp.minZ) std::swap(d->vp.minZ, d->vp.maxZ);
@@ -1525,7 +1557,23 @@ namespace wolf::soft
                 inv.k = &d->vk;
                 inv.opos = Make(0, 0, 0, 1);
                 inv.r[0][0] = float(i + indexOffset);
+                bool trace = int(s.draws + 1) == g_vtraceDraw && g_vtraceLeft > 0 && s.frameIndex == s.framesWanted - 1;
+                if (!trace && g_vtraceLeft > 0 && int(s.draws + 1) == g_vtraceDraw) trace = false;
+                int saved = g_vtraceLeft;
+                if (!trace) g_vtraceLeft = 0;
+                else LOGI("VS trace draw %u index %u (+offset %u)", s.draws + 1, i, indexOffset);
                 inv.Run();
+                if (trace)
+                {
+                    LOGI("  -> opos %g %g %g %g o0 %g %g %g %g", inv.opos[0], inv.opos[1], inv.opos[2], inv.opos[3], inv.o[0][0], inv.o[0][1], inv.o[0][2], inv.o[0][3]);
+                    for (int ci = 0; ci < 8; ci++)
+                    {
+                        const float* cc = &d->vk.c[ci * 4];
+                        LOGI("  c%d %g %g %g %g", ci, cc[0], cc[1], cc[2], cc[3]);
+                    }
+                    g_vtraceLeft = saved - 1;
+                }
+                else g_vtraceLeft = saved;
                 VOut o;
                 for (int k = 0; k < 16; k++) o.o[k] = inv.o[k];
                 float w = inv.opos[3];
@@ -1534,6 +1582,8 @@ namespace wolf::soft
                 return cache.emplace(i, o).first->second;
             };
 
+            g_triIn = g_triCulled = g_triOff = g_depthFail = 0;
+            uint32_t pixelsBefore = s.pixels;
             auto tri = [&](uint32_t a, uint32_t b, uint32_t c, bool cullable) {
                 VOut va = vertex(a), vb = vertex(b), vc = vertex(c);
                 ClipAndDraw(*d, va, vb, vc, cullable);
@@ -1584,6 +1634,15 @@ namespace wolf::soft
                 break;
             }
             s.draws++;
+            static const bool drawLog = getenv("WOLF_SOFT_DRAWLOG") != nullptr;
+            if (drawLog && s.frameIndex == s.framesWanted - 1)
+            {
+                LOGI("draw %u m%u p%u n%u VS %016llX PS %016llX rt %u/%u ds %u: tris %u culled %u offscreen %u depthfail %u pixels %u vp %.0f %.0f %.0f %.0f z %.3f-%.3f sc %d %d %d %d cull %d",
+                     s.draws, mode, prim, numIndices, (unsigned long long)s.activeVs, (unsigned long long)s.activePs,
+                     d->rtCount ? (Reg(RB_COLOR_INFO) & 0xFFF) : 9999, d->rtCount ? d->rts[0]->width : 0, d->ds ? (depthInfo & 0xFFF) : 9999,
+                     g_triIn, g_triCulled, g_triOff, g_depthFail, s.pixels - pixelsBefore, d->vp.x, d->vp.y, d->vp.w, d->vp.h, d->vp.minZ, d->vp.maxZ,
+                     d->scL, d->scT, d->scR, d->scB, d->cull);
+            }
         }
     }
 
@@ -1622,6 +1681,8 @@ namespace wolf::soft
         std::lock_guard g(s.lock);
         if (!s.capturing)
         {
+            if (const char* t = getenv("WOLF_SOFT_PIXEL")) sscanf(t, "%d,%d", &g_traceX, &g_traceY);
+            if (const char* t = getenv("WOLF_SOFT_VTRACE")) { g_vtraceDraw = atoi(t); g_vtraceLeft = 2; }
             double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - s.start).count();
             if (t < s.startAt) return;
             s.capturing = s.framesWanted;

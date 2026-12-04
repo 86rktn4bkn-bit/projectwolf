@@ -1274,6 +1274,9 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
                 sys.ndcScale[1] = ys < 0 ? 1.0f : -1.0f;
             }
             sys.ndcScale[2] = 1.0f;
+            // The game renders with reversed depth (z scale -1, offset 1, GREATER test): the
+            // viewport range is stored low-to-high, so mirror z in the position instead.
+            if (zs < 0.0f) { sys.ndcScale[2] = -1.0f; sys.ndcOffset[2] = 1.0f; }
             vp.MinDepth = std::clamp(zo, 0.0f, 1.0f);
             vp.MaxDepth = std::clamp(zo + zs, 0.0f, 1.0f);
             if (vp.MaxDepth < vp.MinDepth) std::swap(vp.MinDepth, vp.MaxDepth);
