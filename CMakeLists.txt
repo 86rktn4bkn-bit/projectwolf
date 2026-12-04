@@ -202,6 +202,27 @@ if (WIN32)
     endif()
 endif()
 
+# ------------------------------------------------------------------ D3D12 checker (Linux)
+# Compiles the real D3D12 renderer on Linux against a validating stand-in for D3D12/DXGI
+# (src/gpu/d3d12check). Needs only the vkd3d headers (apt install libvkd3d-dev); run with
+# WOLF_D3D12CHECK=1 to find calls that would remove the device on Windows.
+find_path(WOLF_VKD3D_INCLUDE vkd3d/vkd3d_d3d12.h)
+find_package(Python3 COMPONENTS Interpreter QUIET)
+function(wolf_add_d3d12_check target)
+    if (WIN32 OR NOT WOLF_VKD3D_INCLUDE OR NOT Python3_Interpreter_FOUND)
+        return()
+    endif()
+    set(stubs ${CMAKE_BINARY_DIR}/d3d12check/stubs.h)
+    add_custom_command(OUTPUT ${stubs}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/d3d12check
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_d3d12check_stubs.py ${WOLF_VKD3D_INCLUDE}/vkd3d ${stubs}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_d3d12check_stubs.py)
+    target_sources(${target} PRIVATE src/gpu/d3d12check/d3d12check.cpp ${stubs})
+    target_include_directories(${target} PRIVATE ${CMAKE_BINARY_DIR}/d3d12check ${WOLF_VKD3D_INCLUDE}/vkd3d)
+    target_compile_definitions(${target} PRIVATE WOLF_D3D12_CHECK)
+    message(STATUS "projectwolf: D3D12 checker enabled (WOLF_D3D12CHECK=1)")
+endfunction()
+
 if (WOLF_SKIP_RECOMP)
     # CI: compile the runtime against a placeholder layout to catch errors without game files
     add_library(projectwolf_runtime_check OBJECT ${WOLF_RUNTIME_SOURCES})
@@ -212,6 +233,7 @@ if (WOLF_SKIP_RECOMP)
     endif()
     target_compile_options(projectwolf_runtime_check PRIVATE ${WOLF_ARCH_FLAGS} ${WOLF_NOALIAS})
     target_compile_definitions(projectwolf_runtime_check PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+    wolf_add_d3d12_check(projectwolf_runtime_check)
     return()
 endif()
 
@@ -248,4 +270,5 @@ else()
     find_package(Threads REQUIRED)
     target_link_libraries(projectwolf PRIVATE Threads::Threads)
     target_link_options(projectwolf PRIVATE -fuse-ld=lld)
+    wolf_add_d3d12_check(projectwolf)
 endif()

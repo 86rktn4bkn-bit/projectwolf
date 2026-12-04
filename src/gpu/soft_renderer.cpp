@@ -2,6 +2,7 @@
 // microcode semantics as the HLSL translator (xenos_shader.cpp); the draw, render target and
 // resolve logic mirrors renderer_d3d12.cpp so both can be compared.
 #include "soft_renderer.h"
+#include <set>
 #include "gpu.h"
 #include "texture_convert.h"
 #include "xenos_regs.h"
@@ -434,6 +435,10 @@ namespace wolf::soft
             auto rit = s.resolved.find(t.baseAddress & 0x1FFFFFFF);
             if (rit != s.resolved.end() && dim != 2 && dim != 3)
             {
+                static std::set<uint32_t> logged;
+                if (logged.insert(t.baseAddress).second)
+                    LOGI("Soft: resolve %08X sampled as fmt %u %ux%u pitch %u tiled %d endian %u", t.baseAddress, t.format, t.width, t.height,
+                         t.pitch, int(t.tiled), t.endian);
                 b.resolvedTex = true;
                 return &rit->second;
             }
@@ -1444,11 +1449,14 @@ namespace wolf::soft
                 for (uint32_t y = 0; y < std::min(dh, rt->height); y++)
                     memcpy(&out.texels[size_t(y) * dw * 4], &rt->data[size_t(y) * rt->width * 4], size_t(std::min(dw, rt->width)) * 16);
                 s.lastColor = rt;
-                // The CPU reads some resolves back (virtual texture feedback): write 32-bit texels
-                // into guest memory in the tiled layout the copy engine produces.
+                // The CPU reads some resolves back: write 32-bit texels into guest memory in the tiled
+                // layout the copy engine produces. Not for block-format destinations (k_DXT4_5 virtual
+                // texture feedback): the 32-bit write of dw x dh texels overran the 32 KB buffer into
+                // the page table behind it.
                 uint32_t destInfo = Reg(RB_COPY_DEST_INFO);
                 uint32_t endian = destInfo & 7;
                 uint32_t pitchTexels = (dw + 31) & ~31u;
+                if (BlockSize(destFormat) == 1)
                 for (uint32_t y = 0; y < dh; y++)
                     for (uint32_t x = 0; x < dw; x++)
                     {

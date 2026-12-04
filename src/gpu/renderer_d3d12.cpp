@@ -6,7 +6,7 @@
 //  - textures: top mip level only, untiled and converted on the CPU, cached by address/format/size
 //  - resolves copy the render target into a "resolved" texture keyed by the destination address;
 //    VdSwap presents the texture resolved to the front buffer (or the last render target)
-#ifdef _WIN32
+#if defined(_WIN32) || defined(WOLF_D3D12_CHECK)
 
 #include "renderer_d3d12.h"
 #include "gpu.h"
@@ -19,6 +19,7 @@
 #include "../core/memory.h"
 #include "../core/platform.h"
 
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -31,6 +32,11 @@
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
+#else
+// Linux: the same code runs against the validating D3D12 stand-in (src/gpu/d3d12check)
+#include "d3d12check/win_compat.h"
+namespace wolf::d3d12check { void Summary(); }
+#endif
 
 #include <unordered_map>
 #include <map>
@@ -45,10 +51,42 @@
 #include <algorithm>
 #include <cmath>
 #include <cerrno>
+#include <cstdarg>
 #include <chrono>
 
 using Microsoft::WRL::ComPtr;
 using namespace wolf::xenos;
+
+#ifdef _WIN32
+// Device Removed Extended Data (DRED): the MinGW headers only declare the settings interface, so
+// the output structures are declared here (layout as in the Windows SDK d3d12.h).
+namespace wolf::d3d12::dred
+{
+    struct BreadcrumbNode
+    {
+        const char* listNameA; const wchar_t* listNameW; const char* queueNameA; const wchar_t* queueNameW;
+        void* list; void* queue; UINT32 count; const UINT32* lastValue; const UINT32* history; const BreadcrumbNode* next;
+    };
+    struct BreadcrumbsOutput { const BreadcrumbNode* head; };
+    struct AllocationNode { const char* nameA; const wchar_t* nameW; UINT type; const AllocationNode* next; };
+    struct PageFaultOutput { UINT64 va; const AllocationNode* existing; const AllocationNode* recentFreed; };
+    struct IData : public IUnknown
+    {
+        virtual HRESULT STDMETHODCALLTYPE GetAutoBreadcrumbsOutput(BreadcrumbsOutput* out) = 0;
+        virtual HRESULT STDMETHODCALLTYPE GetPageFaultAllocationOutput(PageFaultOutput* out) = 0;
+    };
+    // 98931D33-5AE8-4791-AA3C-1A73A2934E71
+    constexpr GUID kIID = { 0x98931d33, 0x5ae8, 0x4791, { 0xaa, 0x3c, 0x1a, 0x73, 0xa2, 0x93, 0x4e, 0x71 } };
+    const char* OpName(UINT32 op)
+    {
+        static const char* names[] = { "SetMarker", "BeginEvent", "EndEvent", "DrawInstanced", "DrawIndexedInstanced", "ExecuteIndirect",
+                                       "Dispatch", "CopyBufferRegion", "CopyTextureRegion", "CopyResource", "CopyTiles", "ResolveSubresource",
+                                       "ClearRenderTargetView", "ClearUnorderedAccessView", "ClearDepthStencilView", "ResourceBarrier",
+                                       "ExecuteBundle", "Present", "ResolveQueryData", "BeginSubmission", "EndSubmission" };
+        return op < sizeof(names) / sizeof(names[0]) ? names[op] : "?";
+    }
+}
+#endif
 
 namespace wolf::d3d12
 {
@@ -157,6 +195,10 @@ namespace wolf::d3d12
             uint32_t faces = 1;
             uint32_t levels = 1;
             D3D12_CPU_DESCRIPTOR_HANDLE rtv{};   // depth copies are drawn into
+            // Guest bytes as last uploaded (level 0 of every face, then the mip chain). Set for small
+            // textures right away and for big ones once they changed: changes are then found exactly
+            // and only the changed 32x32-block tiles are converted and uploaded again.
+            std::vector<uint8_t> shadow, shadowMips;
         };
 
         struct State
@@ -175,6 +217,7 @@ namespace wolf::d3d12
             uint32_t frame = 0;
             uint64_t frameNumber = 0;
             bool recording = false;
+            bool lost = false;               // device removed: stop rendering, keep the game running
 
             ComPtr<ID3D12DescriptorHeap> rtvHeap, dsvHeap, cpuViewHeap, viewHeap, samplerHeap, cpuSamplerHeap;
             uint32_t rtvSize = 0, dsvSize = 0, viewSize = 0, samplerSize = 0;
@@ -231,8 +274,10 @@ namespace wolf::d3d12
             double textureMs = 0;    // time spent converting textures per report period
             uint64_t lastPresentTicks = 0;
             uint32_t bbWidth = 1280, bbHeight = 720;
+#ifdef _WIN32
             ComPtr<IDXGIAdapter3> adapter;
             ComPtr<ID3D12InfoQueue> infoQueue;
+#endif
             Stats stats;
         };
 
@@ -246,6 +291,22 @@ namespace wolf::d3d12
         }
 
         uint32_t Reg(uint32_t i) { return GpuReadRegister(i); }
+
+        // Debug names show up in DRED page fault reports.
+        void Name(ID3D12Object* o, const char* fmt, ...)
+        {
+            if (!o) return;
+            char text[96];
+            va_list ap;
+            va_start(ap, fmt);
+            vsnprintf(text, sizeof(text), fmt, ap);
+            va_end(ap);
+            wchar_t w[96];
+            size_t i = 0;
+            for (; text[i] && i + 1 < 96; i++) w[i] = wchar_t(text[i]);
+            w[i] = 0;
+            o->SetName(reinterpret_cast<const WCHAR*>(w));
+        }
         float RegF(uint32_t i) { uint32_t v = Reg(i); float f; memcpy(&f, &v, 4); return f; }
 
         D3D12_CPU_DESCRIPTOR_HANDLE CpuView()
@@ -552,6 +613,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             rt.res = CreateTexture(depth ? DXGI_FORMAT_R24G8_TYPELESS : fmt, rt.width, rt.height, 1, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                                    depth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, rt.state, &clear);
             if (!rt.res) return nullptr;
+            Name(rt.res.Get(), "%s target base %u %ux%u", depth ? "depth" : "color", edramBase, rt.width, rt.height);
             if (depth)
             {
                 rt.rtv = s->dsvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -656,45 +718,144 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             return h;
         }
 
-        // Converts all faces of the top mip level and records the copies (resource in COPY_DEST).
-        bool UploadTextureData(Texture& tex, const TextureInfo& t)
+        // Converts a rectangle (in blocks) of one level of one face and records the copy into the
+        // texture (resource in COPY_DEST). Whole level: bw = bh = ~0u.
+        bool UploadTextureRegion(Texture& tex, const TextureInfo& t, uint32_t face, uint32_t level,
+                                 uint32_t bx, uint32_t by, uint32_t bw, uint32_t bh)
         {
             HostFormat hf;
-            std::vector<uint8_t> pixels;
+            static thread_local std::vector<uint8_t> pixels;
             uint32_t rowPitch;
-            bool bc = BlockSize(t.format) == 4;
-            for (uint32_t sub = 0; sub < tex.faces * tex.levels; sub++)
-            {
-                uint32_t face = sub / tex.levels, level = sub % tex.levels;
-                uint32_t lw = std::max(1u, t.width >> level), lh = std::max(1u, t.height >> level);
-                auto c0 = std::chrono::steady_clock::now();
-                bool converted = ConvertTextureLevel(t, g_base + kPhysicalHeapBase, face, level, hf, pixels, rowPitch);
-                s->textureMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
-                if (!converted) return false;
-                uint32_t rows = uint32_t(pixels.size() / rowPitch);
-                uint32_t alignedPitch = (rowPitch + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
-                uint64_t off;
-                uint8_t* dst = UploadAlloc(uint64_t(alignedPitch) * rows, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, off);
-                if (!dst) return false;
-                for (uint32_t r = 0; r < rows; r++) memcpy(dst + size_t(r) * alignedPitch, &pixels[size_t(r) * rowPitch], rowPitch);
-                D3D12_TEXTURE_COPY_LOCATION src{}, dstLoc{};
-                src.pResource = s->upload[s->frame].Get();
-                src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-                src.PlacedFootprint.Offset = off;
-                src.PlacedFootprint.Footprint.Format = tex.format;
-                src.PlacedFootprint.Footprint.Width = bc ? ((lw + 3) & ~3u) : lw;
-                src.PlacedFootprint.Footprint.Height = bc ? ((lh + 3) & ~3u) : lh;
-                src.PlacedFootprint.Footprint.Depth = 1;
-                src.PlacedFootprint.Footprint.RowPitch = alignedPitch;
-                dstLoc.pResource = tex.res.Get();
-                dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                dstLoc.SubresourceIndex = sub;
-                D3D12_BOX box{ 0, 0, 0, bc ? ((lw + 3) & ~3u) : lw, bc ? ((lh + 3) & ~3u) : lh, 1 };
-                // block-compressed levels below 4x4 are copied as one whole block
-                if (bc && level > 0) { box.right = std::max(4u, box.right); box.bottom = std::max(4u, box.bottom); }
-                s->list->CopyTextureRegion(&dstLoc, 0, 0, 0, &src, bc && level > 0 && (lw < 4 || lh < 4) ? nullptr : &box);
-            }
+            uint32_t bs = BlockSize(t.format);
+            bool bc = bs == 4;
+            uint32_t lw = std::max(1u, t.width >> level), lh = std::max(1u, t.height >> level);
+            uint32_t levelBw = (lw + bs - 1) / bs, levelBh = (lh + bs - 1) / bs;
+            if (bx >= levelBw || by >= levelBh) return true;
+            bw = std::min(bw, levelBw - bx);
+            bh = std::min(bh, levelBh - by);
+            auto c0 = std::chrono::steady_clock::now();
+            bool converted = ConvertTextureRegion(t, g_base + kPhysicalHeapBase, face, level, bx, by, bw, bh, hf, pixels, rowPitch);
+            s->textureMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+            if (!converted) return false;
+            uint32_t rows = bh;
+            uint32_t alignedPitch = (rowPitch + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
+            uint64_t off;
+            uint8_t* dst = UploadAlloc(uint64_t(alignedPitch) * rows, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, off);
+            if (!dst) return false;
+            for (uint32_t r = 0; r < rows; r++) memcpy(dst + size_t(r) * alignedPitch, &pixels[size_t(r) * rowPitch], rowPitch);
+            // texels covered by the region; block formats copy whole blocks (also past the edge of
+            // levels smaller than 4x4, which D3D12 allows for the block-aligned size)
+            uint32_t w = bc ? bw * 4 : std::min(bw, lw - bx);
+            uint32_t h = bc ? bh * 4 : std::min(bh, lh - by);
+            D3D12_TEXTURE_COPY_LOCATION src{}, dstLoc{};
+            src.pResource = s->upload[s->frame].Get();
+            src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            src.PlacedFootprint.Offset = off;
+            src.PlacedFootprint.Footprint.Format = tex.format;
+            src.PlacedFootprint.Footprint.Width = w;
+            src.PlacedFootprint.Footprint.Height = h;
+            src.PlacedFootprint.Footprint.Depth = 1;
+            src.PlacedFootprint.Footprint.RowPitch = alignedPitch;
+            dstLoc.pResource = tex.res.Get();
+            dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dstLoc.SubresourceIndex = face * tex.levels + level;
+            D3D12_BOX box{ 0, 0, 0, w, h, 1 };
+            s->list->CopyTextureRegion(&dstLoc, bx * bs, by * bs, 0, &src, &box);
             return true;
+        }
+
+        // Converts every face and level and records the copies (resource in COPY_DEST).
+        bool UploadTextureData(Texture& tex, const TextureInfo& t, uint32_t firstLevel = 0, uint32_t lastLevel = ~0u)
+        {
+            for (uint32_t face = 0; face < tex.faces; face++)
+                for (uint32_t level = firstLevel; level < tex.levels && level <= lastLevel; level++)
+                    if (!UploadTextureRegion(tex, t, face, level, 0, 0, ~0u, ~0u)) return false;
+            return true;
+        }
+
+        struct GuestRanges { uint32_t base0 = 0; uint64_t size0 = 0; uint32_t mipBase = 0; uint64_t mipBytes = 0; bool ok = false; };
+
+        GuestRanges TextureGuestRanges(const Texture& tex, const TextureInfo& t)
+        {
+            GuestRanges g;
+            g.base0 = t.baseAddress & 0x1FFFFFFF;
+            g.size0 = uint64_t(TextureSliceBytes(t)) * tex.faces;
+            if (tex.levels > 1)
+            {
+                g.mipBase = t.mipAddress & 0x1FFFFFFF;
+                g.mipBytes = TextureMipChainBytes(t);
+            }
+            g.ok = g.size0 && g.base0 + g.size0 <= 0x20000000ull && g.mipBase + g.mipBytes <= 0x20000000ull;
+            return g;
+        }
+
+        void TakeShadow(Texture& tex, const GuestRanges& g)
+        {
+            const uint8_t* mem = g_base + kPhysicalHeapBase;
+            tex.shadow.assign(mem + g.base0, mem + g.base0 + g.size0);
+            if (g.mipBytes) tex.shadowMips.assign(mem + g.mipBase, mem + g.mipBase + g.mipBytes);
+        }
+
+        // Once per frame and texture: uploads what the game changed in guest memory.
+        void RefreshTexture(Texture& tex, const TextureInfo& t)
+        {
+            GuestRanges g = TextureGuestRanges(tex, t);
+            if (!g.ok) return;
+            const uint8_t* mem = g_base + kPhysicalHeapBase;
+            if (tex.shadow.empty())
+            {
+                // big textures that never changed: sparse fingerprint
+                uint64_t h = TextureContentHash(t, tex.faces);
+                if (h == tex.contentHash) return;
+                tex.contentHash = h;
+                Barrier(tex.res.Get(), kTextureState, D3D12_RESOURCE_STATE_COPY_DEST);
+                bool ok = UploadTextureData(tex, t);
+                Barrier(tex.res.Get(), D3D12_RESOURCE_STATE_COPY_DEST, kTextureState);
+                if (ok) { s->stats.textureUpdates++; TakeShadow(tex, g); }
+                return;
+            }
+
+            bool mipsChanged = g.mipBytes && (tex.shadowMips.size() != g.mipBytes || memcmp(tex.shadowMips.data(), mem + g.mipBase, g.mipBytes) != 0);
+            bool level0Changed = tex.shadow.size() != g.size0 || memcmp(tex.shadow.data(), mem + g.base0, g.size0) != 0;
+            if (!level0Changed && !mipsChanged) return;
+
+            Barrier(tex.res.Get(), kTextureState, D3D12_RESOURCE_STATE_COPY_DEST);
+            bool ok = true;
+            if (level0Changed)
+            {
+                // tiled single-face textures: one 32x32-block macro tile is 1024 blocks in a row in memory
+                uint32_t addr, bytes, pitchBlocks;
+                bool packed = false;
+                uint32_t bpb = BytesPerBlock(t.format);
+                bool partial = t.tiled && tex.faces == 1 && tex.shadow.size() == g.size0 && bpb &&
+                               TextureLevelGuestRange(t, 0, 0, addr, bytes, pitchBlocks, packed) && !packed;
+                std::vector<uint32_t> dirty;
+                uint32_t tileBytes = 1024 * bpb, tilesPerRow = ((pitchBlocks + 31) & ~31u) / 32, tiles = 0;
+                if (partial)
+                {
+                    tiles = uint32_t(g.size0 / tileBytes);
+                    for (uint32_t i = 0; i < tiles; i++)
+                        if (memcmp(tex.shadow.data() + size_t(i) * tileBytes, mem + g.base0 + size_t(i) * tileBytes, tileBytes) != 0)
+                            dirty.push_back(i);
+                    partial = !dirty.empty() && dirty.size() * 2 <= tiles && tilesPerRow;
+                }
+                if (partial)
+                {
+                    for (uint32_t i : dirty)
+                        ok &= UploadTextureRegion(tex, t, 0, 0, (i % tilesPerRow) * 32, (i / tilesPerRow) * 32, 32, 32);
+                    s->stats.texturePartialUpdates++;
+                }
+                else
+                    for (uint32_t face = 0; face < tex.faces; face++) ok &= UploadTextureRegion(tex, t, face, 0, 0, 0, ~0u, ~0u);
+                memcpy(tex.shadow.data(), mem + g.base0, g.size0);
+            }
+            if (mipsChanged)
+            {
+                ok &= UploadTextureData(tex, t, 1);
+                tex.shadowMips.assign(mem + g.mipBase, mem + g.mipBase + g.mipBytes);
+            }
+            Barrier(tex.res.Get(), D3D12_RESOURCE_STATE_COPY_DEST, kTextureState);
+            if (ok) s->stats.textureUpdates++;
         }
 
         // Returns an SRV for the texture fetch constant (or null).
@@ -710,6 +871,10 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             auto rit = s->resolved.find(t.baseAddress & 0x1FFFFFFF);
             if (rit != s->resolved.end() && dimension != 2 && dimension != 3)
             {
+                static std::unordered_map<uint32_t, uint32_t> logged;
+                if (logged.emplace(t.baseAddress, t.format).second)
+                    LOGI("D3D12: resolve %08X is sampled as format %u %ux%u (pitch %u, %s) - resolved as %ux%u", t.baseAddress, t.format,
+                         t.width, t.height, t.pitch, t.tiled ? "tiled" : "linear", rit->second.width, rit->second.height);
                 out = rit->second.srv;
                 return true;
             }
@@ -721,19 +886,11 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
                 Texture& tex = it->second;
                 tex.lastUseFrame = s->frameNumber;
                 // The game rewrites some textures in place (virtual texture page caches, the
-                // page table, UI): check once per frame and upload again when the data changed.
+                // page table, UI, videos): check once per frame and upload what changed.
                 if (tex.lastCheckFrame != s->frameNumber)
                 {
                     tex.lastCheckFrame = s->frameNumber;
-                    uint64_t h = TextureContentHash(t, tex.faces);
-                    if (h != tex.contentHash)
-                    {
-                        tex.contentHash = h;
-                        Barrier(tex.res.Get(), kTextureState, D3D12_RESOURCE_STATE_COPY_DEST);
-                        bool ok = UploadTextureData(tex, t);
-                        Barrier(tex.res.Get(), D3D12_RESOURCE_STATE_COPY_DEST, kTextureState);
-                        if (ok) s->stats.textureUpdates++;
-                    }
+                    RefreshTexture(tex, t);
                 }
                 out = tex.srv;
                 return true;
@@ -758,6 +915,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             tex.res = CreateTexture(tex.format, resW, resH, tex.faces, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE,
                                     D3D12_RESOURCE_STATE_COPY_DEST, nullptr, tex.levels);
             if (!tex.res) return false;
+            Name(tex.res.Get(), "texture %08X %ux%u fmt %u", t.baseAddress, t.width, t.height, t.format);
             if (!UploadTextureData(tex, t))
             {
                 s->graveyard[s->frame].push_back(tex.res);
@@ -766,6 +924,12 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             Barrier(tex.res.Get(), D3D12_RESOURCE_STATE_COPY_DEST, kTextureState);
             tex.contentHash = TextureContentHash(t, tex.faces);
             tex.lastCheckFrame = s->frameNumber;
+            {
+                // small textures (the virtual texture page table above all) are compared exactly from
+                // the start: a fingerprint misses single changed entries
+                GuestRanges g = TextureGuestRanges(tex, t);
+                if (g.ok && g.size0 + g.mipBytes <= (2u << 20)) TakeShadow(tex, g);
+            }
 
             D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
             sd.Format = tex.format;
@@ -1045,6 +1209,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
                         }
                         out.res = CreateTexture(rt->format, dw, dh, 1, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE,
                                                 D3D12_RESOURCE_STATE_COPY_DEST);
+                        Name(out.res.Get(), "resolve %08X %ux%u", destBase, dw, dh);
                         out.width = dw;
                         out.height = dh;
                         out.format = rt->format;
@@ -1060,7 +1225,12 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
                     b.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
                     D3D12_BOX box{ 0, 0, 0, std::min(dw, rt->width), std::min(dh, rt->height), 1 };
                     s->list->CopyTextureRegion(&a, 0, 0, 0, &b, &box);
-                    if (rt->format == DXGI_FORMAT_R8G8B8A8_UNORM && dw * dh <= 512 * 512 && s->readbackPtr[s->frame])
+                    // Small 32-bit resolves are copied back for the CPU. Never for block-format
+                    // destinations (k_DXT4_5, used for the virtual texture feedback): their size is given
+                    // in 4x4 blocks of 16 bytes and the old 32-bit write-back of dw x dh texels ran 96 KB
+                    // past the 32 KB feedback buffer into the page table right behind it (0E1A7000) -
+                    // that was the green / banded world.
+                    if (rt->format == DXGI_FORMAT_R8G8B8A8_UNORM && BlockSize(destFormat) == 1 && dw * dh <= 512 * 512 && s->readbackPtr[s->frame])
                     {
                         uint32_t bw = box.right, bh = box.bottom;
                         uint32_t rowPitch = (bw * 4 + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
@@ -1428,6 +1598,49 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             s->frameDraws++;
         }
 
+        // The GPU dropped the device: report what DRED knows (last GPU commands, page fault) and stop
+        // drawing. The game keeps running (sound, input); the picture stays black.
+        void DeviceLost()
+        {
+            if (s->lost) return;
+            s->lost = true;
+            LOGE("D3D12: the graphics device was removed (reason 0x%08X) - rendering stops, the game keeps running",
+                 unsigned(s->device->GetDeviceRemovedReason()));
+#ifdef _WIN32
+            ComPtr<IUnknown> unk;
+            dred::IData* data = nullptr;
+            if (SUCCEEDED(s->device->QueryInterface(dred::kIID, reinterpret_cast<void**>(&data))) && data)
+            {
+                dred::BreadcrumbsOutput bo{};
+                if (SUCCEEDED(data->GetAutoBreadcrumbsOutput(&bo)))
+                {
+                    int lists = 0;
+                    for (const dred::BreadcrumbNode* n = bo.head; n && lists < 8; n = n->next, lists++)
+                    {
+                        UINT32 done = n->lastValue ? *n->lastValue : 0;
+                        LOGE("D3D12 DRED: command list %s: %u of %u operations completed", n->listNameA ? n->listNameA : "?", done, n->count);
+                        if (done >= n->count) continue;
+                        UINT32 from = done > 6 ? done - 6 : 0, to = std::min(n->count, done + 4);
+                        for (UINT32 i = from; i < to; i++)
+                            LOGE("D3D12 DRED:   %s op %u: %s", i == done ? ">>" : "  ", i, n->history ? dred::OpName(n->history[i]) : "?");
+                    }
+                }
+                dred::PageFaultOutput pf{};
+                if (SUCCEEDED(data->GetPageFaultAllocationOutput(&pf)) && pf.va)
+                {
+                    LOGE("D3D12 DRED: GPU page fault at %016llX", (unsigned long long)pf.va);
+                    for (const dred::AllocationNode* a = pf.existing; a; a = a->next) LOGE("D3D12 DRED:   live: %s", a->nameA ? a->nameA : "?");
+                    for (const dred::AllocationNode* a = pf.recentFreed; a; a = a->next) LOGE("D3D12 DRED:   recently freed: %s", a->nameA ? a->nameA : "?");
+                }
+                else LOGE("D3D12 DRED: no page fault recorded");
+                data->Release();
+            }
+            else LOGW("D3D12 DRED: not available on this system");
+            if (s->hwnd) SetWindowTextW(s->hwnd, L"projectwolf - Grafikgeraet verloren (Device removed), siehe projectwolf.log");
+#endif
+            LogFlush();
+        }
+
         // Closes and executes the current command list; the next draw starts a new one.
         void SubmitFrame(bool present)
         {
@@ -1438,9 +1651,10 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             if (present)
             {
                 HRESULT hr = s->swapchain->Present(0, 0);
-                if (FAILED(hr))
+                if (FAILED(hr) && !s->lost)
                 {
                     LOGE("D3D12: Present failed (0x%08X, device removed reason 0x%08X)", unsigned(hr), unsigned(s->device->GetDeviceRemovedReason()));
+                    if (FAILED(s->device->GetDeviceRemovedReason())) DeviceLost();
                 }
             }
             s->fenceValues[s->frame] = s->nextFence++;
@@ -1491,6 +1705,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
 
         void CollectDebugMessages()
         {
+#ifdef _WIN32
             if (!s->infoQueue) return;
             UINT64 n = s->infoQueue->GetNumStoredMessages();
             for (UINT64 i = 0; i < n && i < 64; i++)
@@ -1506,6 +1721,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
                 if (s->stats.debugMessages.size() > 300) s->stats.debugMessages.erase(s->stats.debugMessages.begin());
             }
             s->infoQueue->ClearStoredMessages();
+#endif
         }
 
         void UpdateStats()
@@ -1549,6 +1765,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             st.uploadBytesThisFrame = s->uploadCursor;
             st.backbufferWidth = s->bbWidth;
             st.backbufferHeight = s->bbHeight;
+#ifdef _WIN32
             if (s->adapter && s->frameNumber % 30 == 0)
             {
                 DXGI_QUERY_VIDEO_MEMORY_INFO mi{};
@@ -1558,6 +1775,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
                     st.vramBudget = mi.Budget;
                 }
             }
+#endif
             CollectDebugMessages();
         }
 
@@ -1619,11 +1837,13 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
                 s->list->SetGraphicsRootSignature(s->root.Get());
             }
             UpdateStats();
+#ifdef _WIN32
             if (overlay::IsVisible())
             {
                 s->list->OMSetRenderTargets(1, &backRtv, FALSE, nullptr);
                 overlay::Render(s->list.Get(), backRtv, s->bbWidth, s->bbHeight);
             }
+#endif
             Barrier(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
             SubmitFrame(true);
 
@@ -1653,6 +1873,19 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             ComPtr<ID3D12Debug> dbg;
             if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dbg)))) dbg->EnableDebugLayer();
         }
+#ifdef _WIN32
+        if (!getenv("WOLF_NO_DRED"))
+        {
+            // DRED: if the GPU drops the device, the log names the last GPU command and faulting resource
+            ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dredSettings;
+            if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dredSettings))))
+            {
+                dredSettings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                dredSettings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                LOGI("D3D12: DRED enabled (WOLF_NO_DRED=1 turns it off)");
+            }
+        }
+#endif
         if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&s->factory)))) { LOGE("D3D12: no DXGI factory"); return false; }
         if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&s->device)))) { LOGE("D3D12: no device"); return false; }
 
@@ -1660,6 +1893,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
         s->device->CreateCommandQueue(&qd, IID_PPV_ARGS(&s->queue));
         for (auto& a : s->allocators) s->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a));
         s->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, s->allocators[0].Get(), nullptr, IID_PPV_ARGS(&s->list));
+        Name(s->list.Get(), "projectwolf frame");
         s->list->Close();
         s->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&s->fence));
         s->fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -1682,6 +1916,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
         sc1.As(&s->swapchain);
         s->factory->MakeWindowAssociation(s->hwnd, DXGI_MWA_NO_ALT_ENTER);
 
+#ifdef _WIN32
         // adapter info for the overlay
         {
             LUID luid = s->device->GetAdapterLuid();
@@ -1701,6 +1936,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             if (s->stats.debugLayer) s->device.As(&s->infoQueue);
             s->stats.cacheDir = s->cacheDir;
         }
+#endif
 
         auto heap = [](D3D12_DESCRIPTOR_HEAP_TYPE t, uint32_t n, bool visible, ComPtr<ID3D12DescriptorHeap>& h) {
             D3D12_DESCRIPTOR_HEAP_DESC d{ t, n, visible ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE : D3D12_DESCRIPTOR_HEAP_FLAG_NONE };
@@ -1898,6 +2134,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
 
         LOGI("D3D12 renderer ready (%ux%u)", s->bbWidth, s->bbHeight);
 
+#ifdef _WIN32
         if (!overlay::g_disabled)
         {
             D3D12_CPU_DESCRIPTOR_HANDLE cpu = s->viewHeap->GetCPUDescriptorHandleForHeapStart();
@@ -1917,6 +2154,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             oi.rtvFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
             overlay::Init(oi);
         }
+#endif
         return true;
     }
 
@@ -1935,7 +2173,11 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
         if (!s) return;
         s->worker.Stop();
         WaitIdle();
+#ifdef _WIN32
         overlay::Shutdown();
+#else
+        d3d12check::Summary();
+#endif
         if (s->fenceEvent) CloseHandle(s->fenceEvent);
         delete s;
         s = nullptr;
@@ -1967,12 +2209,12 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
 
     void DrawD3D(uint32_t opcode, const uint32_t* packet, uint32_t count)
     {
-        if (s) Draw(opcode, packet, count);
+        if (s && !s->lost) Draw(opcode, packet, count);
     }
 
     void PresentD3D(uint32_t frontbuffer)
     {
-        if (s) Present(frontbuffer);
+        if (s && !s->lost) Present(frontbuffer);
     }
 }
 

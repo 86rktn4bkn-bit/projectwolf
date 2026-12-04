@@ -1,7 +1,7 @@
 # build output and anything derived from the game executable stays local
 build/
 build-*/
-ppc/
+/ppc/
 *.xex
 *.pe
 config/tungsten.local.toml

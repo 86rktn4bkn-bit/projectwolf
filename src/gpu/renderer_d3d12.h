@@ -32,6 +32,7 @@ namespace wolf::d3d12
         uint64_t uploadBytesThisFrame = 0;
         uint64_t cacheHits = 0, compiled = 0, compileFailures = 0;
         uint64_t textureUpdates = 0;
+        uint64_t texturePartialUpdates = 0;    // updates that only uploaded changed tiles
         uint32_t pendingJobs = 0;        // shaders / pipelines still being built in the background     // textures uploaded again because the game changed them
         std::string cacheDir;
         std::string adapter;

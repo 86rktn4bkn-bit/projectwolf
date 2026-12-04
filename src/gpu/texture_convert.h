@@ -55,4 +55,11 @@ namespace wolf::xenos
     uint32_t TextureMipChainBytes(const TextureInfo& info);
     bool ConvertTextureLevel(const TextureInfo& info, const uint8_t* guestMemory, uint32_t face, uint32_t level,
                              HostFormat& outFormat, std::vector<uint8_t>& out, uint32_t& outRowPitch);
+    // Converts a rectangle of one level, given in blocks (4x4 texels for compressed formats).
+    bool ConvertTextureRegion(const TextureInfo& info, const uint8_t* guestMemory, uint32_t face, uint32_t level,
+                              uint32_t xBlocks, uint32_t yBlocks, uint32_t wBlocks, uint32_t hBlocks,
+                              HostFormat& outFormat, std::vector<uint8_t>& out, uint32_t& outRowPitch);
+    // Guest bytes of one level of one face (physical address, size, storage pitch in blocks, packed tail).
+    bool TextureLevelGuestRange(const TextureInfo& info, uint32_t face, uint32_t level, uint32_t& address, uint32_t& bytes,
+                                uint32_t& pitchBlocks, bool& packed);
 }

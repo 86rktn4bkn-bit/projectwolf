@@ -1,6 +1,6 @@
 # Status / Übergabe
 
-_Letzte Aktualisierung: 04.12.2026, 02:00_
+_Letzte Aktualisierung: 04.12.2026, 22:30_
 
 ## Kurzfassung
 
@@ -24,6 +24,34 @@ Behoben: Occlusion Queries (EVENT_WRITE_ZPD → RB_SAMPLE_COUNT_ADDR = Register 
 und Spiegel des physischen Speichers bei 0xC0000000/0xE0000000. Nach dem Laden wartet das Spiel auf
 **A (Enter)** – vorher ist nur ein graues Ladebild zu sehen.
 
+0000000000. [ ] **Stand 04.12. ~22:30 – HIER WEITERMACHEN** (neue Sitzung, alles unter Linux geprüft):
+       - **`src/ppc/ppc_overrides.h` fehlte im Repo** (`.gitignore` hatte `ppc/` → auch `src/ppc/` ignoriert). Neu
+         geschrieben (indirekte Aufrufe über `WolfIndirectCall`), `.gitignore` auf `/ppc/` korrigiert. Ohne die Datei
+         baute niemand außer dem alten Container.
+       - **Grüne/gebänderte Welt, Hauptursache gefunden:** Feedback-Resolve 0E19F000 (64x32, destinfo 01004A01,
+         **fmt 20 = k_DXT4_5**, Größe in 4x4-Blöcken à 16 Byte = 32 KB) wurde als 256x128 32-Bit-Texel (128 KB)
+         zurückgeschrieben → 96 KB über das Pufferende **in die VT-Seitentabelle 0E1A7000** (liegt 32 KB dahinter).
+         Jetzt: keine Rückschreibung für Block-Format-Ziele (D3D12 + Soft-Renderer). Ergebnis Soft-Renderer:
+         Seitentabelle Stufe 0 hat 40960 Einträge (vorher fast leer). Welt ist trotzdem noch einfarbig →
+         zweite Ursache offen (Pixel-Trace `WOLF_SOFT_PIXEL=800,450`, siehe unten).
+         Beleg Format 20: Tiefen-Resolve 0D6C5000 (320x180 fmt 20) wird vom Spiel als **fmt 20 1280x720 tiled**
+         abgetastet; Platz bis 0D7B5000 = 0xF0000 = 320x192 Blöcke x 16 Byte. Wie die GPU 32-Bit-Pixel in ein
+         DXT4_5-Ziel schreibt und wie die CPU das Feedback liest, ist noch offen (Leser per gdb-rwatch auf alle
+         drei Spiegel A/C/E, Skript-Idee: rwatch auf g_base+0xA/C/E0000000+0x0E19F040).
+       - **D3D12-Prüfer für Linux** (`src/gpu/d3d12check/`, `WOLF_D3D12CHECK=1`, braucht `libvkd3d-dev`): der echte
+         D3D12-Renderer läuft unter Linux gegen eine validierende D3D12-Attrappe (Lebensdauer, Zustände, Deskriptoren,
+         Kopien, Allocator-Reset, Close-Fehler; GPU wird nur beim Warten fertig). Ergebnis: 12.600 Bilder /
+         2,6 Mio. Draws im Zug, **0 Probleme** → das Device-removed bei Marco ist kein API-Fehler.
+       - **Device removed:** DRED eingebaut (Breadcrumbs + Page-Fault im Log, `WOLF_NO_DRED=1` aus), Objektnamen für
+         DRED, nach Geräteverlust wird nicht mehr gerendert (vorher Absturz im Present, sub_8331859C/VdSwap).
+         Nächster Schritt: Marcos Log mit `D3D12 DRED:`-Zeilen auswerten.
+       - **Texturen:** Änderungen jetzt exakt per Schattenkopie (kleine Texturen ab Start, z. B. Seitentabelle; große
+         nach der ersten Änderung), nur geänderte 32x32-Block-Kacheln werden neu konvertiert/hochgeladen
+         (`UploadTextureRegion`, `ConvertTextureRegion`). Linux-Prüfer: 1300–4500 ms → 0–26 ms pro 300 Bilder.
+       - **CPU:** HTTP-Debugserver des Spiels (Port 8080) drehte einen ganzen Kern (select/accept ohne Warten) → jetzt
+         mit Timeout/Sleep.
+       - Linux-Headless-Läufe ohne Renderer bleiben bei ~140 s stehen (Render-Thread des Spiels wartet aktiv auf die
+         GPU, CP leer, Konkurrenz um `g_dispatcherLock`, 2 Kerne im Container) – bei Marco nicht beobachtet, offen.
 000000000. [ ] **Stand 04.12. ~21:00 (Commit ad35ed1, EXE an Marco) – HIER WEITERMACHEN:**
        - Device removed: WaitForFrame brach nach 2 s ab → Allocator-Reset/Freigabe während die GPU noch lief
          (INVALID_CALL). Jetzt unbegrenztes Warten mit Log „still waiting for the GPU“. Bei Marco prüfen.

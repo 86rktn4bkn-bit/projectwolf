@@ -265,12 +265,33 @@ namespace wolf::xenos
     bool ConvertTextureLevel(const TextureInfo& t, const uint8_t* mem, uint32_t face, uint32_t level, HostFormat& outFormat,
                              std::vector<uint8_t>& out, uint32_t& outRowPitch)
     {
+        return ConvertTextureRegion(t, mem, face, level, 0, 0, ~0u, ~0u, outFormat, out, outRowPitch);
+    }
+
+    bool TextureLevelGuestRange(const TextureInfo& t, uint32_t face, uint32_t level, uint32_t& address, uint32_t& bytes,
+                                uint32_t& pitchBlocks, bool& packed)
+    {
+        LevelLayout L;
+        if (!GetLevelLayout(t, level, L)) return false;
+        address = L.address + face * L.faceBytes;
+        bytes = L.faceBytes;
+        pitchBlocks = L.pitchBlocks;
+        packed = L.xBlocks || L.yBlocks;
+        return true;
+    }
+
+    bool ConvertTextureRegion(const TextureInfo& t, const uint8_t* mem, uint32_t face, uint32_t level,
+                              uint32_t x0, uint32_t y0, uint32_t regionW, uint32_t regionH,
+                              HostFormat& outFormat, std::vector<uint8_t>& out, uint32_t& outRowPitch)
+    {
         outFormat = HostFormatFor(t.format);
         if (outFormat == HostFormat::Unsupported) return false;
         LevelLayout L;
         if (!GetLevelLayout(t, level, L)) return false;
         uint32_t bs = BlockSize(t.format), bpb = BytesPerBlock(t.format);
-        uint32_t wBlocks = (L.width + bs - 1) / bs, hBlocks = (L.height + bs - 1) / bs;
+        uint32_t levelW = (L.width + bs - 1) / bs, levelH = (L.height + bs - 1) / bs;
+        if (x0 >= levelW || y0 >= levelH) return false;
+        uint32_t wBlocks = std::min(regionW, levelW - x0), hBlocks = std::min(regionH, levelH - y0);
         uint32_t base = L.address + face * L.faceBytes;
 
         bool expand = (t.format == 3 || t.format == 4 || t.format == 15 || t.format == 7 || t.format == 24);
@@ -283,7 +304,7 @@ namespace wolf::xenos
         {
             for (uint32_t x = 0; x < wBlocks; x++)
             {
-                uint32_t bx = x + L.xBlocks, by = y + L.yBlocks;
+                uint32_t bx = x0 + x + L.xBlocks, by = y0 + y + L.yBlocks;
                 uint32_t blockIndex = t.tiled ? TiledOffset2D(bx, by, L.pitchBlocks, bpb) : by * L.pitchBlocks + bx;
                 uint64_t src = uint64_t(base) + uint64_t(blockIndex) * bpb;
                 if (src + bpb > 0x20000000) continue;

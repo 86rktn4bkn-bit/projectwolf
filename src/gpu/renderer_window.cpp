@@ -29,6 +29,8 @@
 #endif
 #include <windows.h>
 #include "renderer_d3d12.h"
+#elif defined(WOLF_D3D12_CHECK)
+#include "renderer_d3d12.h"
 #endif
 #include "overlay.h"
 #include "xenos_shader.h"
@@ -179,14 +181,24 @@ namespace wolf
         }
         return true;
 #else
+#ifdef WOLF_D3D12_CHECK
+        // Linux: run the real D3D12 renderer against the validating stand-in (WOLF_D3D12CHECK=1)
+        if (getenv("WOLF_D3D12CHECK") && !g_disableD3D12)
+        {
+            std::string cache = g_rendererCacheDir.empty() ? std::string("shadercache") : g_rendererCacheDir;
+            d3d12::Init(nullptr, cache);
+        }
+#endif
         return true;
 #endif
     }
 
     void RendererShutdown()
     {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(WOLF_D3D12_CHECK)
         d3d12::Shutdown();
+#endif
+#ifdef _WIN32
         if (s_window) DestroyWindow(s_window);
 #endif
     }
@@ -412,7 +424,7 @@ namespace wolf
     void RendererLoadShader(uint32_t type, uint32_t address, uint32_t sizeDwords, const uint32_t* immediate)
     {
         s_shaderLoads++;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(WOLF_D3D12_CHECK)
         d3d12::LoadShaderD3D(type, address, sizeDwords, immediate);
 #endif
         if ((census::enabled || framedump::armAt >= 0 || soft::Enabled()) && sizeDwords && sizeDwords <= 0x4000)
@@ -467,7 +479,7 @@ namespace wolf
         if (census::enabled) census::OnDraw();
         if (framedump::armAt >= 0) framedump::OnDraw(opcode, packet, count);
         if (soft::Enabled()) soft::OnDraw(opcode, packet, count);
-#ifdef _WIN32
+#if defined(_WIN32) || defined(WOLF_D3D12_CHECK)
         d3d12::DrawD3D(opcode, packet, count);
 #else
         (void)opcode; (void)packet; (void)count;
@@ -480,7 +492,7 @@ namespace wolf
         if (height) s_lastHeight = height;
         if (framedump::armAt >= 0) framedump::OnPresent();
         if (soft::Enabled()) soft::OnPresent(frontbuffer);
-#ifdef _WIN32
+#if defined(_WIN32) || defined(WOLF_D3D12_CHECK)
         d3d12::PresentD3D(frontbuffer);
 #else
         (void)frontbuffer;

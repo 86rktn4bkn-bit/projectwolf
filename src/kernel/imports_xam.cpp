@@ -1,4 +1,5 @@
 // xam.xex: users, input, content (saves), UI, notifications, tasks and networking stubs.
+#include <algorithm>
 #include <unordered_map>
 #include "kernel.h"
 #include "../core/platform.h"
@@ -625,16 +626,23 @@ WOLF_IMPORT(NetDll_connect)
     RET(0xFFFFFFFF);
 }
 WOLF_IMPORT(NetDll_listen) { RET(0); }
-WOLF_IMPORT(NetDll_accept) { s_wsaError = kWsaWouldBlock; RET(0xFFFFFFFF); }
+// Nothing ever connects. The game's debug HTTP server (port 8080) polls accept/select in a loop:
+// without waiting there, that thread burned a whole CPU core for the entire session.
+WOLF_IMPORT(NetDll_accept) { PlatformSleepMs(10); s_wsaError = kWsaWouldBlock; RET(0xFFFFFFFF); }
 WOLF_IMPORT(NetDll_select)
 {
-    // (caller, nfds, readfds, writefds, exceptfds, timeout): nothing is ever ready
+    // (caller, nfds, readfds, writefds, exceptfds, timeout): nothing is ever ready, so wait out
+    // the timeout like a real select (null timeout = wait forever: wait in slices)
     for (uint32_t set : { ARG_U32(5), ARG_U32(6), ARG_U32(7) })
         if (set) Store32(set, 0);
+    uint32_t tv = ARG_U32(8);
+    uint64_t ms = 100;
+    if (tv) ms = uint64_t(Load32(tv)) * 1000 + Load32(tv + 4) / 1000;
+    PlatformSleepMs(uint32_t(std::clamp<uint64_t>(ms, 1, 100)));
     RET(0);
 }
-WOLF_IMPORT(NetDll_recv) { s_wsaError = kWsaWouldBlock; RET(0xFFFFFFFF); }
-WOLF_IMPORT(NetDll_recvfrom) { s_wsaError = kWsaWouldBlock; RET(0xFFFFFFFF); }
+WOLF_IMPORT(NetDll_recv) { PlatformSleepMs(1); s_wsaError = kWsaWouldBlock; RET(0xFFFFFFFF); }
+WOLF_IMPORT(NetDll_recvfrom) { PlatformSleepMs(1); s_wsaError = kWsaWouldBlock; RET(0xFFFFFFFF); }
 WOLF_IMPORT(NetDll_send) { RET(ARG_U32(6)); }      // (caller, s, buf, len, flags): pretend it was sent
 WOLF_IMPORT(NetDll_sendto) { RET(ARG_U32(6)); }    // (caller, s, buf, len, flags, to, tolen)
 WOLF_IMPORT(NetDll_inet_addr)
