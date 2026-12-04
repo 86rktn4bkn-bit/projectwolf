@@ -52,7 +52,18 @@ und Spiegel des physischen Speichers bei 0xC0000000/0xE0000000. Nach dem Laden w
        D3DCompile der langen übersetzten Shader (30 neue Shader im Level). Jetzt D3DCOMPILE_SKIP_OPTIMIZATION,
        Zeitmessung („compiling … took“, „slow frame … ms“, „ms compiling shaders / creating pipelines /
        converting textures“). Beim zweiten Start kommen die Shader aus wolfdata/shadercache.
-00. [ ] **XMA-Dekodierung für Ton im Level**: Im Ladebildschirm kommt Ton aus XAudio (ohne XMA, Spitzenpegel
+00. [ ] **XMA-Dekodierung für Ton im Level** – Analyse 04.12. nachmittags: Das Spiel importiert nur
+       XMACreateContext/XMAReleaseContext und spricht die XMA-Hardware selbst an: es liest die
+       Kontext-Array-Adresse aus Register 0x600 (0x7FEA1800, lwbrx, sub_830C6B80 → 0x83806768) und schreibt
+       Kick (0x650.., 0x7FEA1940), Lock (0x690.., 0x7FEA1A40) und Clear (0x6A0.., 0x7FEA1A80) per
+       `stwbrx` (PPC_MM_STORE_U32, bit = Kontextindex = (ptr - array) >> 6). Unser XMACreateContext liefert
+       einzelne Blöcke und Register 0x600 ist 0 → Indizes stimmen nicht. Plan: 320×64-Byte-Array im
+       physischen Speicher, Register 0x600 setzen, PPC_MM_STORE_U32 in src/ppc/ppc_overrides.h auf einen
+       MMIO-Handler legen (nur 13 Stellen im Spiel), Kontexte beim Kick und im Audio-Takt abarbeiten,
+       2-KB-Pakete mit FFmpeg-xma2 dekodieren (16-Bit-BE-PCM in den Ausgabering, 256-Byte-Blöcke).
+       FFmpeg (LGPL) sollte per Skript minimal gebaut werden (nur xma1/xma2, statisch, Linux + MinGW);
+       **dieser Build-Schritt wurde in der Sitzung vom Sicherheitssystem blockiert** – erst mit Marco klären.
+       Alter Stand: Im Ladebildschirm kommt Ton aus XAudio (ohne XMA, Spitzenpegel
        bis 0,8), im Level legt das Spiel 34–46 XMA-Kontexte an (XMACreateContext) und alles bleibt still.
        Nötig: XMA-Register im MMIO-Fenster (0x7FEA0000, Kick/Clear/Disable) pollen, Kontexte
        (64 Byte in physischem Speicher) lesen, XMA2-Pakete dekodieren (FFmpeg xma2/wmapro, LGPL) und
