@@ -35,7 +35,8 @@ und Spiegel des physischen Speichers bei 0xC0000000/0xE0000000. Nach dem Laden w
        b) **Feedback-Rücklesen**: Szene schreibt VT-Feedback in MRT1 (EDRAM 1350) → Resolve 0D7B5000 →
        Verkleinerung → Resolve 0E19F000 64x32 (destinfo fmt 20) → CPU liest. Im Soft-Renderer werden
        Resolves jetzt in den Gastspeicher geschrieben (gekachelt, Endian aus RB_COPY_DEST_INFO); **D3D12
-       schreibt noch nicht zurück** (nächster Schritt: Readback-Puffer für kleine Resolves). (4) Tiefen-Resolve
+       schreibt kleine Resolves (≤512×512, RGBA8) jetzt über Readback-Puffer zurück** (eine Bildverzögerung, beim
+       Wiederverwenden des Frame-Slots in BeginFrame/FlushWritebacks) – bei Marco prüfen, ob VT-Seiten nachladen. (4) Tiefen-Resolve
        (src 4, dest 0D6C5000, Maße in 4x4-Blöcken weil fmt 20) fehlt in D3D12 noch (Soft-Renderer hat ihn).
        Referenz: Video der Build-Version zeigt in c03p3 den Speisewagen innen (Tisch, Holz, warme Farben).
 00000. [ ] **Stand 04.12. nachmittags (Commit 55e8cef, EXE an Marco):** Ursache der einfarbigen Welt gefunden

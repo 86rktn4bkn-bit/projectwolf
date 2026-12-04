@@ -58,6 +58,7 @@ namespace wolf::d3d12
         constexpr uint32_t kViewDescriptorsPerFrame = 120000;
         constexpr uint32_t kSamplerTables = 32;     // tables of 32 samplers per frame
         constexpr uint64_t kUploadSize = 96ull << 20;
+        constexpr uint64_t kReadbackSize = 8ull << 20;
         constexpr uint64_t kSharedSize = 512ull << 20;
         constexpr uint32_t kTableSize = 97;
         constexpr uint32_t kCpuViews = 262144;
@@ -186,6 +187,14 @@ namespace wolf::d3d12
             ComPtr<ID3D12Resource> upload[kFrames];
             uint8_t* uploadPtr[kFrames] = {};
             uint64_t uploadCursor = 0;
+
+            // Small resolves are copied back into guest memory: the CPU reads them (virtual
+            // texture feedback decides which texture pages get streamed in).
+            struct Writeback { uint64_t offset; uint32_t width, height, rowPitch, dest, endian; };
+            ComPtr<ID3D12Resource> readback[kFrames];
+            uint8_t* readbackPtr[kFrames] = {};
+            uint64_t readbackCursor = 0;
+            std::vector<Writeback> writebacks[kFrames];
 
             std::unordered_map<uint64_t, std::unique_ptr<Shader>> shaders;
             uint64_t activeVs = 0, activePs = 0;
@@ -323,10 +332,31 @@ namespace wolf::d3d12
             for (uint32_t f = 0; f < kFrames; f++) WaitForFrame(f);
         }
 
+        // Writes the resolves read back with this frame slot into guest memory (tiled, 32 bpp).
+        void FlushWritebacks(uint32_t f)
+        {
+            for (const auto& w : s->writebacks[f])
+            {
+                uint32_t pitchTexels = (w.width + 31) & ~31u;
+                for (uint32_t y = 0; y < w.height; y++)
+                    for (uint32_t x = 0; x < w.width; x++)
+                    {
+                        uint8_t b[4];
+                        memcpy(b, s->readbackPtr[f] + w.offset + size_t(y) * w.rowPitch + size_t(x) * 4, 4);
+                        SwapBlock(b, 4, w.endian);
+                        uint64_t addr = uint64_t(w.dest) + uint64_t(TiledOffset2D(x, y, pitchTexels, 4)) * 4;
+                        if (addr + 4 <= 0x20000000ull) memcpy(g_base + kPhysicalHeapBase + addr, b, 4);
+                    }
+            }
+            s->writebacks[f].clear();
+        }
+
         void BeginFrame()
         {
             if (s->recording) return;
             WaitForFrame(s->frame);
+            if (s->readbackPtr[s->frame]) FlushWritebacks(s->frame);
+            s->readbackCursor = 0;
             s->allocators[s->frame]->Reset();
             s->list->Reset(s->allocators[s->frame].Get(), nullptr);
             ID3D12DescriptorHeap* heaps[] = { s->viewHeap.Get(), s->samplerHeap.Get() };
@@ -927,6 +957,23 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
                     b.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
                     D3D12_BOX box{ 0, 0, 0, std::min(dw, rt->width), std::min(dh, rt->height), 1 };
                     s->list->CopyTextureRegion(&a, 0, 0, 0, &b, &box);
+                    if (rt->format == DXGI_FORMAT_R8G8B8A8_UNORM && dw * dh <= 512 * 512 && s->readbackPtr[s->frame])
+                    {
+                        uint32_t bw = box.right, bh = box.bottom;
+                        uint32_t rowPitch = (bw * 4 + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
+                        uint64_t offset = (s->readbackCursor + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) & ~uint64_t(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
+                        if (offset + uint64_t(rowPitch) * bh <= kReadbackSize)
+                        {
+                            D3D12_TEXTURE_COPY_LOCATION rb{};
+                            rb.pResource = s->readback[s->frame].Get();
+                            rb.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                            rb.PlacedFootprint.Offset = offset;
+                            rb.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, bw, bh, 1, rowPitch };
+                            s->list->CopyTextureRegion(&rb, 0, 0, 0, &b, &box);
+                            s->readbackCursor = offset + uint64_t(rowPitch) * bh;
+                            s->writebacks[s->frame].push_back({ offset, bw, bh, rowPitch, destBase, Reg(RB_COPY_DEST_INFO) & 7 });
+                        }
+                    }
                     Transition(rt, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     Barrier(out.res.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                     s->lastColor = rt;
@@ -1616,6 +1663,14 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             s->device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&s->upload[i]));
             D3D12_RANGE none{ 0, 0 };
             s->upload[i]->Map(0, &none, reinterpret_cast<void**>(&s->uploadPtr[i]));
+        }
+        {
+            D3D12_HEAP_PROPERTIES rbHeap{ D3D12_HEAP_TYPE_READBACK };
+            D3D12_RESOURCE_DESC rd = bd;
+            rd.Width = kReadbackSize;
+            for (uint32_t i = 0; i < kFrames; i++)
+                if (SUCCEEDED(s->device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&s->readback[i]))))
+                    s->readback[i]->Map(0, nullptr, reinterpret_cast<void**>(&s->readbackPtr[i]));
         }
         D3D12_SHADER_RESOURCE_VIEW_DESC raw{};
         raw.Format = DXGI_FORMAT_R32_TYPELESS;
