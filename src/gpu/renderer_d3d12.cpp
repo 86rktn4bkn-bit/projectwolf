@@ -319,12 +319,19 @@ namespace wolf::d3d12
             return r;
         }
 
+        // Never give up waiting: resetting the allocator or releasing resources the GPU still
+        // uses is an invalid call and removes the device (seen on Intel UHD 620 after slow frames).
         void WaitForFrame(uint32_t f)
         {
-            if (s->fence->GetCompletedValue() < s->fenceValues[f])
+            if (s->fence->GetCompletedValue() >= s->fenceValues[f]) return;
+            s->fence->SetEventOnCompletion(s->fenceValues[f], s->fenceEvent);
+            auto t0 = std::chrono::steady_clock::now();
+            while (WaitForSingleObject(s->fenceEvent, 1000) == WAIT_TIMEOUT)
             {
-                s->fence->SetEventOnCompletion(s->fenceValues[f], s->fenceEvent);
-                WaitForSingleObject(s->fenceEvent, 2000);
+                if (s->fence->GetCompletedValue() >= s->fenceValues[f]) break;
+                if (FAILED(s->device->GetDeviceRemovedReason())) break;
+                double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                LOGW("D3D12: still waiting for the GPU (%.0f s)", sec);
             }
         }
 
