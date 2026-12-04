@@ -24,6 +24,21 @@ Behoben: Occlusion Queries (EVENT_WRITE_ZPD → RB_SAMPLE_COUNT_ADDR = Register 
 und Spiegel des physischen Speichers bei 0xC0000000/0xE0000000. Nach dem Laden wartet das Spiel auf
 **A (Enter)** – vorher ist nur ein graues Ladebild zu sehen.
 
+00000. [ ] **Stand 04.12. nachmittags (Commit 55e8cef, EXE an Marco):** Ursache der einfarbigen Welt gefunden
+       (per `WOLF_FRAMEDUMP=125` unter Linux): ps_param_gen wird über **SQ_PROGRAM_CNTL Bit 18** eingeschaltet,
+       Register = SQ_CONTEXT_MISC Bits 8–15. Wir hatten SQ_CONTEXT_MISC Bit 8 abgefragt → bei Register 0/6 aus →
+       das Abschluss-Composite (Draw #286: Vollbild-Quad, liest Szene-Resolve 0D7B5000 mit `abs(r0)*c0.zw+c0.xy`)
+       hat nur ein Texel gelesen. 28 von 49 param_gen-Draws pro Bild waren betroffen (alle Post-Passes).
+       Außerdem: MSAA-Clears (4x, halbe Auflösung, pitch 640) werden jetzt ×2 skaliert; Übersetzer erzeugt
+       gerade Code mit r0..rN-Variablen (81 von 82 Level-Shadern, nur Shader mit Schleifen behalten den
+       pc-switch); Optimierung LEVEL1 für gerade Shader; Sampler-Tabellen-Überlauf → Submit; offene-Dateien-Limit
+       angehoben (Windows hatte bei FileCache487 die 512 FILE*-Grenze erreicht → Shader-Cache errno 24 und
+       vermutlich auch die Ladebildschirm-Musik, die unter Linux zu hören ist). **Zu prüfen bei Marco:**
+       Welt sichtbar? Ton im Ladebildschirm? Cache-Dateien? FPS? Device removed (0x887A0005/0x887A0001 nach
+       165 s im letzten Log) – Verdacht: extrem langsame alte switch-Shader (TDR).
+       Shader-Prüfung offline: `clang++ -std=c++20 tools/shader_test.cpp src/gpu/xenos_shader.cpp -ldl` und
+       `shader_test <dir mit .bin> /usr/local/lib/python3.13/dist-packages/slangpy/libslang-compiler.so.0.2026.12`
+       (Shader mit `--dump-shaders` sammeln; alle 82 Level-Shader kompilieren).
 0000. [ ] **Marcos Log 04.12. 01:47:** Shader-Kompilierung 3–4,6 s pro Shader (auch mit SKIP_OPTIMIZATION),
        Pipeline-Erstellung ~2 s → bis zu 44 s Stillstand. Außerdem wurden die Spiel-Shader **nie in den
        Cache geschrieben** (in wolfdata/shadercache lagen nur 5 Dateien aus dem ersten Start). Jetzt:
