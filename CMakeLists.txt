@@ -161,6 +161,7 @@ set(WOLF_RUNTIME_SOURCES
     src/kernel/imports_rtl.cpp
     src/kernel/imports_xam.cpp
     src/kernel/audio.cpp
+    src/kernel/audio_output.cpp
     src/kernel/exports.cpp
     src/gpu/command_processor.cpp
     src/gpu/renderer_window.cpp

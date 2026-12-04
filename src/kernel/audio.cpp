@@ -1,6 +1,7 @@
 // XAudio render driver: the title's XAudio2 engine registers a callback that must be called every
-// 256 samples (48 kHz). Submitted frames are currently discarded (audio output comes later).
+// 256 samples (48 kHz). Submitted frames go to the host audio output (audio_output.cpp).
 #include "kernel.h"
+#include "audio_output.h"
 #include "../core/platform.h"
 
 #include <thread>
@@ -18,15 +19,27 @@ namespace wolf
     static void* s_audioThread = nullptr;
     static std::atomic<bool> s_audioRunning{ false };
     static std::atomic<uint64_t> s_framesSubmitted{ 0 };
+    static std::atomic<uint32_t> s_xmaContexts{ 0 };
 
     static void AudioThread()
     {
         ThreadCreateHelper("XAudio driver");
         auto next = std::chrono::steady_clock::now();
+        auto lastStats = next;
         while (s_audioRunning && !g_exitRequested)
         {
             next += std::chrono::microseconds(5333); // 256 samples @ 48 kHz
             std::this_thread::sleep_until(next);
+            if (next - lastStats > std::chrono::seconds(10))
+            {
+                lastStats = next;
+                AudioOutputStats st = AudioOutputGetStats(true);
+                LOGI("Audio: %llu frames, %llu with sound, peak %.3f, %llu dropped, %u XMA contexts",
+                     (unsigned long long)st.frames, (unsigned long long)st.nonSilentFrames, st.peak,
+                     (unsigned long long)st.droppedFrames, s_xmaContexts.load());
+            }
+            // the sound card sets the pace: don't run ahead of what it has played
+            if (AudioOutputQueued() > 6) continue;
             for (int i = 0; i < 8; i++)
             {
                 uint32_t cb, arg;
@@ -47,6 +60,7 @@ namespace wolf
     void AudioShutdown()
     {
         s_audioRunning = false;
+        AudioOutputStop();
     }
 }
 
@@ -69,7 +83,10 @@ WOLF_IMPORT(XAudioRegisterRenderDriverClient)
         Store32(ARG_U32(4), 0x41550000 | i);
         LOGI("XAudio render client %u: callback %08X arg %08X", i, s_clients[i].callback, s_clients[i].callbackArg);
         if (!s_audioRunning.exchange(true))
+        {
+            AudioOutputStart();
             s_audioThread = PlatformCreateThread(AudioThread, 64ull << 20);
+        }
         RET(STATUS_SUCCESS);
     }
     RET(STATUS_NO_MEMORY);
@@ -85,7 +102,9 @@ WOLF_IMPORT(XAudioUnregisterRenderDriverClient)
 
 WOLF_IMPORT(XAudioSubmitRenderDriverFrame)
 {
+    // (driver, samples): 6 x 256 big-endian floats
     s_framesSubmitted++;
+    if (ARG_U32(4)) AudioOutputSubmit(reinterpret_cast<const uint8_t*>(Host(ARG_U32(4))));
     RET(STATUS_SUCCESS);
 }
 
@@ -103,11 +122,13 @@ WOLF_IMPORT(XMACreateContext)
 {
     uint32_t c = g_physicalHeap.Alloc(0x40, 0x100);
     Store32(ARG_U32(3), c);
+    s_xmaContexts++;
     RET(STATUS_SUCCESS);
 }
 
 WOLF_IMPORT(XMAReleaseContext)
 {
     g_physicalHeap.Free(ARG_U32(3) & ~0xFFu);
+    s_xmaContexts--;
     RET(STATUS_SUCCESS);
 }
