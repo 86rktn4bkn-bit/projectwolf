@@ -24,6 +24,19 @@ Behoben: Occlusion Queries (EVENT_WRITE_ZPD → RB_SAMPLE_COUNT_ADDR = Register 
 und Spiegel des physischen Speichers bei 0xC0000000/0xE0000000. Nach dem Laden wartet das Spiel auf
 **A (Enter)** – vorher ist nur ein graues Ladebild zu sehen.
 
+000000000. [ ] **Stand 04.12. ~21:00 (Commit ad35ed1, EXE an Marco) – HIER WEITERMACHEN:**
+       - Device removed: WaitForFrame brach nach 2 s ab → Allocator-Reset/Freigabe während die GPU noch lief
+         (INVALID_CALL). Jetzt unbegrenztes Warten mit Log „still waiting for the GPU“. Bei Marco prüfen.
+       - Grün im Zug = VT-Seitentabelle Stufe 0 leer, Seiten werden nicht nachgeladen. Offene Frage: Format des
+         Feedback-Resolves 0E19F000 (destinfo 01004A01, fmt 20, „64x32“). Achtung: Resolve skaliert jetzt bei
+         Block-Formaten dw/dh ×4 (für den Tiefen-Resolve 320x180→1280x720 richtig), für den Feedback-Resolve
+         (Quelle pitch 160) vermutlich falsch → evtl. nur bei src 4 skalieren. CPU-Seite: sub_82992E50 und
+         sub_8298AA20 leeren den Puffer (memset sub_83259B90 auf obj+180, Größe (obj+176)<<7); den Leser
+         (wer wertet das Feedback aus) noch per gdb finden: `rwatch` auf g_base+0xAE19F040 mit `ignore` (gdb-Skript
+         /tmp/rwatch2.gdb, Symbol _ZN4wolf6g_baseE). Danach Format der Rückschreibung anpassen.
+       - Soft-Renderer-Langlauf zum Prüfen, ob Seiten nachladen: Seitentabellen-Zähler im Log
+         („page table 0E1A7000 non-zero texels per level“) über mehrere Bilder vergleichen.
+       - Marco findet „Grafiktools“ (Debug-Layer) nicht in den optionalen Features.
 00000000. [ ] **Marcos Test 04.12. 20:15 (Log 0ca774b1 + Video):** Intro läuft mit Ton (1–2 Aussetzer), im Zug
        wieder Farbbänder/grün, nach 146 s **Device removed (0x887A0005, Grund 0x887A0001 = INVALID_CALL)**,
        danach schwarz. Kurz davor „pipeline creation failed“ (Folge, nicht Ursache). Jetzt: Tiefen-Resolve in D3D12
