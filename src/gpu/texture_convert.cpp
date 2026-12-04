@@ -45,6 +45,16 @@ namespace wolf::xenos
         t.mipMaxLevel = Bits(f[4], 6, 4);
         t.packedMips = Bits(f[5], 11, 1);
         t.mipAddress = Bits(f[5], 12, 20) << 12;
+
+        // Colour-grading curves (256x1, linear): the game's generator (sub_828F8D60) writes 8-bit
+        // RGBA texels, but the fetch constants say DXT4_5 / 32_FLOAT. Read as DXT5 the curve turns
+        // the whole picture into colour bands. Treat them as 8888 (halves swapped) and as 8-bit
+        // data; the result matches the grading seen in videos of the build. Cause unexplained.
+        if (!t.tiled && t.height == 1 && t.dimension == 1)
+        {
+            if (t.format == 20) { t.format = 6; t.endian = 3; }
+            else if (t.format == 36) { t.format = 2; t.endian = 0; t.swizzle = 0x000; }
+        }
         return t;
     }
 
@@ -100,7 +110,7 @@ namespace wolf::xenos
     }
 
     // Texel (block) offset of (x, y) inside a tiled 2D surface (XGAddress2DTiledOffset).
-    static uint32_t TiledOffset2D(uint32_t x, uint32_t y, uint32_t widthInBlocks, uint32_t bytesPerBlock)
+    uint32_t TiledOffset2D(uint32_t x, uint32_t y, uint32_t widthInBlocks, uint32_t bytesPerBlock)
     {
         uint32_t alignedWidth = (widthInBlocks + 31) & ~31u;
         uint32_t logBpp = (bytesPerBlock >> 2) + ((bytesPerBlock >> 1) >> (bytesPerBlock >> 2));
@@ -111,7 +121,7 @@ namespace wolf::xenos
                 (((((y & 8) >> 2) + (x >> 3)) & 3) << 6)) >> logBpp;
     }
 
-    static void SwapBlock(uint8_t* p, uint32_t size, uint32_t endian)
+    void SwapBlock(uint8_t* p, uint32_t size, uint32_t endian)
     {
         if (endian == 1) // 8in16
             for (uint32_t i = 0; i + 1 < size; i += 2) std::swap(p[i], p[i + 1]);

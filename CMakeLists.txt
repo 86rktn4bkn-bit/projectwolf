@@ -165,6 +165,7 @@ set(WOLF_RUNTIME_SOURCES
     src/kernel/exports.cpp
     src/gpu/command_processor.cpp
     src/gpu/renderer_window.cpp
+    src/gpu/soft_renderer.cpp
     src/gpu/xenos_shader.cpp
     src/gpu/texture_convert.cpp
     src/gpu/renderer_d3d12.cpp

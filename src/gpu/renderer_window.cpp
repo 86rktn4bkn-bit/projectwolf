@@ -5,6 +5,7 @@
 #include "gpu.h"
 #include "../core/log.h"
 #include "../core/platform.h"
+#include "soft_renderer.h"
 #include "../input/input.h"
 
 #include <atomic>
@@ -414,12 +415,13 @@ namespace wolf
 #ifdef _WIN32
         d3d12::LoadShaderD3D(type, address, sizeDwords, immediate);
 #endif
-        if ((census::enabled || framedump::armAt >= 0) && sizeDwords && sizeDwords <= 0x4000)
+        if ((census::enabled || framedump::armAt >= 0 || soft::Enabled()) && sizeDwords && sizeDwords <= 0x4000)
         {
             std::vector<uint32_t> w(sizeDwords);
             for (uint32_t i = 0; i < sizeDwords; i++) w[i] = immediate ? immediate[i] : Load32(address + i * 4);
             if (census::enabled) census::OnShader(type, w.data(), sizeDwords);
             if (framedump::armAt >= 0) framedump::OnShader(type, w.data(), sizeDwords);
+            if (soft::Enabled()) soft::OnShader(type, w.data(), sizeDwords);
         }
         if (!g_dumpShaders || sizeDwords == 0 || sizeDwords > 0x4000) return;
         // big-endian dwords, exactly as the GPU sees them
@@ -443,10 +445,28 @@ namespace wolf
         fclose(f);
     }
 
+    // WOLF_LOG_RESOLVES=1: every new resolve destination (address, size, format) once.
+    static void LogResolve()
+    {
+        static const bool enabled = getenv("WOLF_LOG_RESOLVES") != nullptr;
+        if (!enabled || (GpuReadRegister(xenos::RB_MODECONTROL) & 7) != 6) return;
+        static std::mutex lock;
+        static std::set<uint64_t> seen;
+        uint32_t dest = GpuReadRegister(xenos::RB_COPY_DEST_BASE), pitch = GpuReadRegister(xenos::RB_COPY_DEST_PITCH);
+        uint32_t info = GpuReadRegister(xenos::RB_COPY_DEST_INFO), cc = GpuReadRegister(xenos::RB_COPY_CONTROL);
+        uint64_t key = (uint64_t(dest) << 32) ^ pitch ^ (uint64_t(info) << 7) ^ cc;
+        std::lock_guard g(lock);
+        if (!seen.insert(key).second) return;
+        LOGI("Resolve: src %u -> %08X %ux%u destinfo %08X (fmt %u) control %08X", cc & 7, dest, pitch & 0x3FFF, (pitch >> 16) & 0x3FFF,
+             info, (info >> 7) & 0x3F, cc);
+    }
+
     void RendererDraw(uint32_t opcode, const uint32_t* packet, uint32_t count)
     {
+        LogResolve();
         if (census::enabled) census::OnDraw();
         if (framedump::armAt >= 0) framedump::OnDraw(opcode, packet, count);
+        if (soft::Enabled()) soft::OnDraw(opcode, packet, count);
 #ifdef _WIN32
         d3d12::DrawD3D(opcode, packet, count);
 #else
@@ -459,6 +479,7 @@ namespace wolf
         if (width) s_lastWidth = width;
         if (height) s_lastHeight = height;
         if (framedump::armAt >= 0) framedump::OnPresent();
+        if (soft::Enabled()) soft::OnPresent(frontbuffer);
 #ifdef _WIN32
         d3d12::PresentD3D(frontbuffer);
 #else

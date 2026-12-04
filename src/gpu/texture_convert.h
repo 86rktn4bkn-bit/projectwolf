@@ -41,6 +41,11 @@ namespace wolf::xenos
     // Bytes one 2D slice / cube face occupies in guest memory (page aligned).
     uint32_t TextureSliceBytes(const TextureInfo& info);
 
+    // Block index of (x, y) in a tiled 2D surface (Xenos 32x32-block tiling).
+    uint32_t TiledOffset2D(uint32_t x, uint32_t y, uint32_t widthInBlocks, uint32_t bytesPerBlock);
+    // Guest endian swap of one block (1 = 8in16, 2 = 8in32, 3 = 16in32); its own inverse.
+    void SwapBlock(uint8_t* p, uint32_t size, uint32_t endian);
+
     bool ConvertTexture(const TextureInfo& info, const uint8_t* guestMemory, uint32_t face,
                         HostFormat& outFormat, std::vector<uint8_t>& out, uint32_t& outRowPitch);
 }
