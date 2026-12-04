@@ -24,6 +24,16 @@ Behoben: Occlusion Queries (EVENT_WRITE_ZPD → RB_SAMPLE_COUNT_ADDR = Register 
 und Spiegel des physischen Speichers bei 0xC0000000/0xE0000000. Nach dem Laden wartet das Spiel auf
 **A (Enter)** – vorher ist nur ein graues Ladebild zu sehen.
 
+0000000. [ ] **Stand 04.12. ~20:30 (Commit 095e8f7, EXE an Marco):** (a) **Umgekehrte Tiefe**: das Spiel setzt
+       ZSCALE -1/ZOFFSET 1 mit GREATER-Test; wir hatten den Bereich sortiert → Himmel lag vor allem. Jetzt z in der
+       Position gespiegelt → Welt-Geometrie (Masten, Oberleitung, Gleise, Landschaft) sichtbar. (b) **Mip-Stufen**
+       (Xenos-Layout, gepackter Schwanz, lineare Zeilen auf 256 Byte) in D3D12 + Soft-Renderer; die VT-Seitentabelle
+       0E1A7000 (512x512 RGB565, 7 Stufen) hat nur in den gröberen Stufen Einträge, Stufe 0 ist fast leer, bis
+       Seiten nachgeladen werden. (c) Pixel-Trace zeigt: Oberflächen lesen Seitentabelle → 0 → physische Seite (0,0)
+       = einheitliche türkise Fläche. Unter Linux headless gibt es kein Feedback (nur im Soft-Renderer-Bild), daher
+       dort noch keine Seiten; unter Windows liest D3D12 das Feedback jetzt jedes Bild zurück → **bei Marco prüfen,
+       ob Texturen nachladen**. Fehlend im Dump: `_vmtr.pages_minlod` (Fallback-Bild). Debug: WOLF_SOFT_PIXEL=x,y,
+       WOLF_SOFT_DRAWLOG=1, WOLF_SOFT_VTRACE=<draw>.
 000000. [ ] **Stand 04.12. abends (Commit 14dd7cf): Software-Renderer unter Linux** – `WOLF_SOFTFRAME=122:6`
        (+ Linux-Test-Rezept unten) rendert 6 Bilder auf der CPU (Mikrocode-Interpreter, gleiche Ziel-/Resolve-
        Logik wie D3D12) nach `build-linux/softframe/` (frameN.png + jeder Resolve als PNG, ~13 s/Bild).
