@@ -24,6 +24,20 @@ Behoben: Occlusion Queries (EVENT_WRITE_ZPD → RB_SAMPLE_COUNT_ADDR = Register 
 und Spiegel des physischen Speichers bei 0xC0000000/0xE0000000. Nach dem Laden wartet das Spiel auf
 **A (Enter)** – vorher ist nur ein graues Ladebild zu sehen.
 
+000000. [ ] **Stand 04.12. abends (Commit 14dd7cf): Software-Renderer unter Linux** – `WOLF_SOFTFRAME=122:6`
+       (+ Linux-Test-Rezept unten) rendert 6 Bilder auf der CPU (Mikrocode-Interpreter, gleiche Ziel-/Resolve-
+       Logik wie D3D12) nach `build-linux/softframe/` (frameN.png + jeder Resolve als PNG, ~13 s/Bild).
+       Ergebnisse: (1) Post-Processing jetzt korrekt (param_gen), (2) **Farbkurven-LUTs** (256x1, linear,
+       Fetch sagt DXT4_5 bzw. 32_FLOAT) enthalten 8-Bit-Daten (Generator sub_828F8D60, Watchpoint per gdb) →
+       in ParseTextureFetch umgedeutet (8888 16in32 / k_8), Ursache unklar; damit natürliche Farben statt
+       Farbbändern. (3) Welt noch ohne richtige Texturen (grün/türkis), Himmel/Wolken korrekt. Verdacht:
+       **Virtual Texturing**: a) Mip-Stufen fehlen (Seitentabelle hat 10 Mips, wir laden nur Mip 0),
+       b) **Feedback-Rücklesen**: Szene schreibt VT-Feedback in MRT1 (EDRAM 1350) → Resolve 0D7B5000 →
+       Verkleinerung → Resolve 0E19F000 64x32 (destinfo fmt 20) → CPU liest. Im Soft-Renderer werden
+       Resolves jetzt in den Gastspeicher geschrieben (gekachelt, Endian aus RB_COPY_DEST_INFO); **D3D12
+       schreibt noch nicht zurück** (nächster Schritt: Readback-Puffer für kleine Resolves). (4) Tiefen-Resolve
+       (src 4, dest 0D6C5000, Maße in 4x4-Blöcken weil fmt 20) fehlt in D3D12 noch (Soft-Renderer hat ihn).
+       Referenz: Video der Build-Version zeigt in c03p3 den Speisewagen innen (Tisch, Holz, warme Farben).
 00000. [ ] **Stand 04.12. nachmittags (Commit 55e8cef, EXE an Marco):** Ursache der einfarbigen Welt gefunden
        (per `WOLF_FRAMEDUMP=125` unter Linux): ps_param_gen wird über **SQ_PROGRAM_CNTL Bit 18** eingeschaltet,
        Register = SQ_CONTEXT_MISC Bits 8–15. Wir hatten SQ_CONTEXT_MISC Bit 8 abgefragt → bei Register 0/6 aus →
