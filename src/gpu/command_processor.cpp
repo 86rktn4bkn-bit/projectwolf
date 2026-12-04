@@ -245,7 +245,27 @@ namespace wolf
         }
 
         case 0x5B: // EVENT_WRITE_ZPD
+        {
+            // Occlusion queries: D3D writes 0xFFFFFEED into the sample count block on query end and
+            // the renderer thread spins until the GPU overwrote it (the level hung on this).
+            // Report a fixed number of visible samples, like real hardware would after the draw.
+            GpuWriteRegister(0x21F9, d[0] & 0x3F);
+            uint32_t sampleAddr = GpuReadRegister(0x2325);          // RB_SAMPLE_COUNT_ADDR (found by scanning)
+            if (!sampleAddr) break;
+            uint32_t a = GpuPhysToGuest(sampleAddr & ~3u);
+            constexpr uint32_t kQueryFinished = 0xFFFFFEED;
+            // { Total_A, Total_B, ZFail_A, ZFail_B, ZPass_A, ZPass_B, StencilFail_A, StencilFail_B }
+            bool endZPass = Load32(a + 16) == kQueryFinished && Load32(a + 20) == kQueryFinished;
+            bool endZFail = Load32(a + 8) == kQueryFinished && Load32(a + 12) == kQueryFinished;
+            for (uint32_t i = 0; i < 8; i++) Store32(a + i * 4, 0);
+            if (endZPass || endZFail)
+            {
+                constexpr uint32_t kFakeSamples = 1000;
+                Store32(a + 16, kFakeSamples);
+                Store32(a + 0, kFakeSamples);
+            }
             break;
+        }
 
         case 0x54: // INTERRUPT (one call per CPU bit)
             for (uint32_t cpu = 0; cpu < 6; cpu++)

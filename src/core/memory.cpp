@@ -3,10 +3,23 @@
 #include "log.h"
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
+#ifndef MEM_RESERVE_PLACEHOLDER
+#define MEM_RESERVE_PLACEHOLDER 0x00040000
+#endif
+#ifndef MEM_REPLACE_PLACEHOLDER
+#define MEM_REPLACE_PLACEHOLDER 0x00004000
+#endif
+#ifndef MEM_PRESERVE_PLACEHOLDER
+#define MEM_PRESERVE_PLACEHOLDER 0x00000002
+#endif
 #else
 #include <sys/mman.h>
+#include <unistd.h>
+#include <sys/syscall.h>
 #endif
 
 namespace wolf
@@ -15,15 +28,68 @@ namespace wolf
     GuestHeap g_virtualHeap;
     GuestHeap g_physicalHeap;
 
+    // Physical memory (512 MB) is visible three times, like on the console: 0xA0000000 (64 KB
+    // pages), 0xC0000000 (16 MB pages) and 0xE0000000 (4 KB pages) all show the same bytes.
+    // Direct3D turns GPU addresses back into 0xC... pointers (occlusion query results).
+    static constexpr uint32_t kPhysicalViews[] = { 0xA0000000, 0xC0000000, 0xE0000000 };
+    static constexpr uint32_t kPhysicalSize = 0x20000000;
+    static bool s_physicalMirrored = false;
+
+#ifdef _WIN32
+    static bool ReserveWithMirrors()
+    {
+        using VirtualAlloc2Fn = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void*, ULONG);
+        using MapViewOfFile3Fn = PVOID(WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void*, ULONG);
+        HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
+        auto va2 = kb ? reinterpret_cast<VirtualAlloc2Fn>(GetProcAddress(kb, "VirtualAlloc2")) : nullptr;
+        auto mv3 = kb ? reinterpret_cast<MapViewOfFile3Fn>(GetProcAddress(kb, "MapViewOfFile3")) : nullptr;
+        if (!va2 || !mv3) return false;   // older than Windows 10 1803
+        auto* base = static_cast<uint8_t*>(va2(nullptr, nullptr, size_t(PPC_MEMORY_SIZE), MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0));
+        if (!base) return false;
+        // split the placeholder into [0, A0000000) [A0..C0) [C0..E0) [E0..4G)
+        bool ok = VirtualFree(base, kPhysicalViews[0], MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) &&
+                  VirtualFree(base + kPhysicalViews[0], kPhysicalSize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) &&
+                  VirtualFree(base + kPhysicalViews[1], kPhysicalSize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+        HANDLE section = ok ? CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, kPhysicalSize, nullptr) : nullptr;
+        if (section)
+        {
+            for (uint32_t view : kPhysicalViews)
+                ok = ok && mv3(section, GetCurrentProcess(), base + view, 0, kPhysicalSize, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0) != nullptr;
+            ok = ok && va2(GetCurrentProcess(), base, kPhysicalViews[0], MEM_RESERVE | MEM_REPLACE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0) != nullptr;
+        }
+        if (!section || !ok)
+        {
+            LOGW("Physical memory mirrors could not be set up (error %lu)", GetLastError());
+            return false;   // the address space leaks here, but this path should never be taken
+        }
+        g_base = base;
+        return true;
+    }
+#endif
+
     bool MemoryInit()
     {
 #ifdef _WIN32
         // Reserve only; ranges are committed when they are handed out. The first 64 KB stay
         // inaccessible so guest null pointer accesses crash instead of silently corrupting.
-        g_base = static_cast<uint8_t*>(VirtualAlloc(nullptr, PPC_MEMORY_SIZE, MEM_RESERVE, PAGE_NOACCESS));
+        s_physicalMirrored = ReserveWithMirrors();
+        if (!s_physicalMirrored)
+            g_base = static_cast<uint8_t*>(VirtualAlloc(nullptr, PPC_MEMORY_SIZE, MEM_RESERVE, PAGE_NOACCESS));
 #else
         void* p = mmap(nullptr, PPC_MEMORY_SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         g_base = p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
+        if (g_base)
+        {
+            int fd = int(syscall(SYS_memfd_create, "wolf-physical", 0u));
+            if (fd >= 0 && ftruncate(fd, kPhysicalSize) == 0)
+            {
+                s_physicalMirrored = true;
+                for (uint32_t view : kPhysicalViews)
+                    if (mmap(g_base + view, kPhysicalSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED)
+                        s_physicalMirrored = false;
+            }
+            if (fd >= 0) close(fd);
+        }
 #endif
         if (!g_base)
         {
@@ -37,13 +103,15 @@ namespace wolf
         MemoryCommit(kMmioBase, kMmioSize);
         // All of physical memory is always accessible on the console (Direct3D relies on page
         // granularity when it writes small textures), so the whole range is committed up front.
-        MemoryCommit(kPhysicalHeapBase, kPhysicalHeapEnd - kPhysicalHeapBase);
+        if (s_physicalMirrored) LOGI("Physical memory mapped at A0000000, C0000000 and E0000000");
+        else MemoryCommit(kPhysicalHeapBase, kPhysicalHeapEnd - kPhysicalHeapBase);
         return true;
     }
 
     void MemoryCommit(uint32_t address, uint32_t size)
     {
         if (!size) return;
+        if (s_physicalMirrored && address >= kPhysicalViews[0]) return;   // section views are always committed
         uint64_t start = address & ~uint64_t(0xFFF);
         uint64_t end = (uint64_t(address) + size + 0xFFF) & ~uint64_t(0xFFF);
 #ifdef _WIN32

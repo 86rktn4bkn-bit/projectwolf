@@ -8,6 +8,10 @@
 #include <algorithm>
 #include <mutex>
 #include <atomic>
+#include <chrono>
+#include <vector>
+#include <string>
+#include <cstdlib>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -31,7 +35,48 @@ namespace wolf
     static std::atomic<uint32_t> s_packet{ 0 };
     static std::atomic<bool> s_focused{ true };
 
-    void InputInit() {}
+    // Test hook: WOLF_AUTOPAD="<sec>:<buttons> <sec>:<buttons> ..." presses controller buttons at
+    // the given times (each press lasts 0.3 s, overlapping presses combine). Buttons are joined with
+    // '+': a b x y start back up down left right lb rb lt rt.
+    struct PadEvent { double time; uint16_t buttons; bool lt, rt; };
+    static std::vector<PadEvent> s_padScript;
+    static std::chrono::steady_clock::time_point s_inputStart;
+
+    void InputInit()
+    {
+        s_inputStart = std::chrono::steady_clock::now();
+        const char* script = getenv("WOLF_AUTOPAD");
+        if (!script) return;
+        std::string all = script;
+        size_t pos = 0;
+        while (pos < all.size())
+        {
+            size_t end = all.find(' ', pos);
+            if (end == std::string::npos) end = all.size();
+            std::string item = all.substr(pos, end - pos);
+            pos = end + 1;
+            size_t colon = item.find(':');
+            if (colon == std::string::npos) continue;
+            PadEvent e{ atof(item.substr(0, colon).c_str()), 0, false, false };
+            std::string names = item.substr(colon + 1) + "+";
+            size_t p = 0;
+            while (p < names.size())
+            {
+                size_t q = names.find('+', p);
+                std::string n = names.substr(p, q - p);
+                p = q + 1;
+                if (n == "a") e.buttons |= kPadA; else if (n == "b") e.buttons |= kPadB;
+                else if (n == "x") e.buttons |= kPadX; else if (n == "y") e.buttons |= kPadY;
+                else if (n == "start") e.buttons |= kPadStart; else if (n == "back") e.buttons |= kPadBack;
+                else if (n == "up") e.buttons |= kPadUp; else if (n == "down") e.buttons |= kPadDown;
+                else if (n == "left") e.buttons |= kPadLeft; else if (n == "right") e.buttons |= kPadRight;
+                else if (n == "lb") e.buttons |= kPadLB; else if (n == "rb") e.buttons |= kPadRB;
+                else if (n == "lt") e.lt = true; else if (n == "rt") e.rt = true;
+            }
+            s_padScript.push_back(e);
+        }
+        LOGI("WOLF_AUTOPAD: %zu events", s_padScript.size());
+    }
 
     void InputSetKeyboardFocus(bool focused)
     {
@@ -173,6 +218,17 @@ namespace wolf
     {
         GamepadState s;
         if (user == 0) s = KeyboardPad();
+        if (user == 0 && !s_padScript.empty())
+        {
+            double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - s_inputStart).count();
+            for (auto& e : s_padScript)
+                if (now >= e.time && now < e.time + 0.3)
+                {
+                    s.buttons |= e.buttons;
+                    if (e.lt) s.leftTrigger = 255;
+                    if (e.rt) s.rightTrigger = 255;
+                }
+        }
 #ifdef _WIN32
         XINPUT_STATE xs{};
         if (XInputGetState(user, &xs) == ERROR_SUCCESS)
