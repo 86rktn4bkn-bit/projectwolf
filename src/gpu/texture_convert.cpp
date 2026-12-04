@@ -123,6 +123,17 @@ namespace wolf::xenos
 
     static uint8_t Expand(uint32_t v, uint32_t bits) { return uint8_t((v * 255 + ((1u << bits) - 1) / 2) / ((1u << bits) - 1)); }
 
+    uint32_t TextureSliceBytes(const TextureInfo& t)
+    {
+        uint32_t bs = BlockSize(t.format), bpb = BytesPerBlock(t.format);
+        if (!bs || !bpb) return 0;
+        uint32_t wBlocks = (t.width + bs - 1) / bs, hBlocks = (t.height + bs - 1) / bs;
+        uint32_t pitchBlocks = std::max<uint32_t>((t.pitch ? t.pitch : t.width) / bs, wBlocks);
+        uint32_t alignedH = (hBlocks + 31) & ~31u;
+        uint32_t sliceBytes = (t.tiled ? ((pitchBlocks + 31) & ~31u) * alignedH : pitchBlocks * hBlocks) * bpb;
+        return (sliceBytes + 4095) & ~4095u;
+    }
+
     bool ConvertTexture(const TextureInfo& t, const uint8_t* mem, uint32_t face, HostFormat& outFormat,
                         std::vector<uint8_t>& out, uint32_t& outRowPitch)
     {

@@ -31,6 +31,7 @@ namespace wolf::d3d12
         uint32_t cpuViews = 0, viewDescriptorsThisFrame = 0;
         uint64_t uploadBytesThisFrame = 0;
         uint64_t cacheHits = 0, compiled = 0, compileFailures = 0;
+        uint64_t textureUpdates = 0;     // textures uploaded again because the game changed them
         std::string cacheDir;
         std::string adapter;
         uint64_t dedicatedVram = 0, vramUsage = 0, vramBudget = 0;

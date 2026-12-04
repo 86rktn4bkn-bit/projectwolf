@@ -27,6 +27,11 @@
 #include "renderer_d3d12.h"
 #endif
 #include "overlay.h"
+#include "xenos_shader.h"
+#include "xenos_regs.h"
+#include "texture_convert.h"
+#include <map>
+#include <unordered_map>
 
 namespace wolf
 {
@@ -184,6 +189,61 @@ namespace wolf
 
     void RendererOnRegisterWrite(uint32_t, uint32_t) {}
 
+    // Headless texture census (WOLF_TEX_CENSUS=1): which texture formats the draws really use,
+    // so missing formats can be found without a GPU.
+    namespace census
+    {
+        static const bool enabled = getenv("WOLF_TEX_CENSUS") != nullptr;
+        static std::mutex lock;
+        static std::unordered_map<uint64_t, std::vector<xenos::TextureFetchInfo>> shaderTextures;
+        static uint64_t activeVs = 0, activePs = 0;
+        static std::map<uint32_t, uint64_t> counts;   // (format << 8 | dimension << 4 | tiled) -> draws
+        static auto last = std::chrono::steady_clock::now();
+
+        static void OnShader(uint32_t type, const uint32_t* words, uint32_t n)
+        {
+            uint64_t h = 1469598103934665603ull;
+            for (uint32_t i = 0; i < n; i++) { h ^= words[i]; h *= 1099511628211ull; }
+            h ^= type;
+            std::lock_guard g(lock);
+            (type == 0 ? activeVs : activePs) = h;
+            if (shaderTextures.count(h)) return;
+            auto r = xenos::Translate(type == 0 ? xenos::ShaderStage::Vertex : xenos::ShaderStage::Pixel, words, n);
+            shaderTextures[h] = r.textures;
+        }
+
+        static void OnDraw()
+        {
+            std::lock_guard g(lock);
+            for (uint64_t sh : { activeVs, activePs })
+            {
+                auto it = shaderTextures.find(sh);
+                if (it == shaderTextures.end()) continue;
+                for (auto& tf : it->second)
+                {
+                    uint32_t f[6];
+                    for (int i = 0; i < 6; i++) f[i] = GpuReadRegister(xenos::SHADER_CONSTANT_FETCH_00_0 + tf.slot * 6 + i);
+                    auto info = xenos::ParseTextureFetch(f);
+                    if (!info.valid) continue;
+                    counts[(info.format << 8) | (tf.dimension << 4) | (info.tiled ? 1 : 0)]++;
+                }
+            }
+            auto now = std::chrono::steady_clock::now();
+            if (now - last < std::chrono::seconds(10)) return;
+            last = now;
+            std::string line;
+            for (auto& [k, n] : counts)
+            {
+                char buf[96];
+                bool ok = xenos::HostFormatFor(k >> 8) != xenos::HostFormat::Unsupported;
+                snprintf(buf, sizeof(buf), " fmt%u/dim%u%s:%llu%s", k >> 8, (k >> 4) & 15, (k & 1) ? "t" : "", (unsigned long long)n, ok ? "" : "(!)");
+                line += buf;
+            }
+            LOGI("Texture census:%s", line.c_str());
+            counts.clear();
+        }
+    }
+
     bool g_dumpShaders = false;
     std::string g_shaderDumpDir;
 
@@ -193,6 +253,12 @@ namespace wolf
 #ifdef _WIN32
         d3d12::LoadShaderD3D(type, address, sizeDwords, immediate);
 #endif
+        if (census::enabled && sizeDwords && sizeDwords <= 0x4000)
+        {
+            std::vector<uint32_t> w(sizeDwords);
+            for (uint32_t i = 0; i < sizeDwords; i++) w[i] = immediate ? immediate[i] : Load32(address + i * 4);
+            census::OnShader(type, w.data(), sizeDwords);
+        }
         if (!g_dumpShaders || sizeDwords == 0 || sizeDwords > 0x4000) return;
         // big-endian dwords, exactly as the GPU sees them
         std::vector<uint32_t> words(sizeDwords);
@@ -217,6 +283,7 @@ namespace wolf
 
     void RendererDraw(uint32_t opcode, const uint32_t* packet, uint32_t count)
     {
+        if (census::enabled) census::OnDraw();
 #ifdef _WIN32
         d3d12::DrawD3D(opcode, packet, count);
 #else

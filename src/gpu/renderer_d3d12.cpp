@@ -83,6 +83,9 @@ namespace wolf::d3d12
             uint32_t width = 0, height = 0;
             DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
             uint64_t lastUseFrame = 0;
+            uint64_t contentHash = 0;      // sparse hash of the guest data, to notice updates
+            uint64_t lastCheckFrame = ~0ull;
+            uint32_t faces = 1;
         };
 
         struct State
@@ -450,6 +453,62 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             return D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(c[0], c[1], c[2], c[3]);
         }
 
+        const D3D12_RESOURCE_STATES kTextureState =
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+        // Cheap fingerprint of a texture's guest memory: 16 bytes every few hundred bytes.
+        uint64_t TextureContentHash(const TextureInfo& t, uint32_t faces)
+        {
+            uint64_t size = uint64_t(TextureSliceBytes(t)) * faces;
+            uint32_t base = t.baseAddress & 0x1FFFFFFF;
+            if (!size || base + size > 0x20000000ull) return 0;
+            const uint8_t* p = g_base + kPhysicalHeapBase + base;
+            uint64_t stride = std::max<uint64_t>(256, (size / 4096) & ~15ull);
+            uint64_t h = 1469598103934665603ull;
+            for (uint64_t o = 0; o + 16 <= size; o += stride)
+            {
+                uint64_t a, b;
+                memcpy(&a, p + o, 8);
+                memcpy(&b, p + o + 8, 8);
+                h = (h ^ a) * 1099511628211ull;
+                h = (h ^ b) * 1099511628211ull;
+            }
+            return h;
+        }
+
+        // Converts all faces of the top mip level and records the copies (resource in COPY_DEST).
+        bool UploadTextureData(Texture& tex, const TextureInfo& t)
+        {
+            HostFormat hf;
+            std::vector<uint8_t> pixels;
+            uint32_t rowPitch;
+            bool bc = BlockSize(t.format) == 4;
+            for (uint32_t face = 0; face < tex.faces; face++)
+            {
+                if (!ConvertTexture(t, g_base + kPhysicalHeapBase, face, hf, pixels, rowPitch)) return false;
+                uint32_t rows = uint32_t(pixels.size() / rowPitch);
+                uint32_t alignedPitch = (rowPitch + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
+                uint64_t off;
+                uint8_t* dst = UploadAlloc(uint64_t(alignedPitch) * rows, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, off);
+                if (!dst) return false;
+                for (uint32_t r = 0; r < rows; r++) memcpy(dst + size_t(r) * alignedPitch, &pixels[size_t(r) * rowPitch], rowPitch);
+                D3D12_TEXTURE_COPY_LOCATION src{}, dstLoc{};
+                src.pResource = s->upload[s->frame].Get();
+                src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                src.PlacedFootprint.Offset = off;
+                src.PlacedFootprint.Footprint.Format = tex.format;
+                src.PlacedFootprint.Footprint.Width = bc ? ((t.width + 3) & ~3u) : t.width;
+                src.PlacedFootprint.Footprint.Height = bc ? ((t.height + 3) & ~3u) : t.height;
+                src.PlacedFootprint.Footprint.Depth = 1;
+                src.PlacedFootprint.Footprint.RowPitch = alignedPitch;
+                dstLoc.pResource = tex.res.Get();
+                dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                dstLoc.SubresourceIndex = face;
+                s->list->CopyTextureRegion(&dstLoc, 0, 0, 0, &src, nullptr);
+            }
+            return true;
+        }
+
         // Returns an SRV for the texture fetch constant (or null).
         bool GetTextureSrv(uint32_t slot, uint32_t dimension, D3D12_CPU_DESCRIPTOR_HANDLE& out, float4* sizeOut)
         {
@@ -471,55 +530,46 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             auto it = s->textures.find(key);
             if (it != s->textures.end())
             {
-                it->second.lastUseFrame = s->frameNumber;
-                out = it->second.srv;
+                Texture& tex = it->second;
+                tex.lastUseFrame = s->frameNumber;
+                // The game rewrites some textures in place (virtual texture page caches, the
+                // page table, UI): check once per frame and upload again when the data changed.
+                if (tex.lastCheckFrame != s->frameNumber)
+                {
+                    tex.lastCheckFrame = s->frameNumber;
+                    uint64_t h = TextureContentHash(t, tex.faces);
+                    if (h != tex.contentHash)
+                    {
+                        tex.contentHash = h;
+                        Barrier(tex.res.Get(), kTextureState, D3D12_RESOURCE_STATE_COPY_DEST);
+                        bool ok = UploadTextureData(tex, t);
+                        Barrier(tex.res.Get(), D3D12_RESOURCE_STATE_COPY_DEST, kTextureState);
+                        if (ok) s->stats.textureUpdates++;
+                    }
+                }
+                out = tex.srv;
                 return true;
             }
 
-            uint32_t faces = (dimension == 3) ? 6 : 1;
             if (dimension == 2) return false;  // 3D textures not uploaded yet
-            HostFormat hf;
-            std::vector<uint8_t> pixels;
-            uint32_t rowPitch;
             Texture tex;
+            tex.faces = (dimension == 3) ? 6 : 1;
             tex.width = t.width;
             tex.height = t.height;
-            bool first = true;
-            for (uint32_t face = 0; face < faces; face++)
+            tex.format = DxgiFor(HostFormatFor(t.format));
+            if (tex.format == DXGI_FORMAT_UNKNOWN) return false;
+            bool bc = BlockSize(t.format) == 4;
+            tex.res = CreateTexture(tex.format, bc ? (t.width + 3) & ~3u : t.width, bc ? (t.height + 3) & ~3u : t.height, tex.faces,
+                                    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            if (!tex.res) return false;
+            if (!UploadTextureData(tex, t))
             {
-                if (!ConvertTexture(t, g_base + kPhysicalHeapBase, face, hf, pixels, rowPitch)) return false;
-                if (first)
-                {
-                    tex.format = DxgiFor(hf);
-                    if (tex.format == DXGI_FORMAT_UNKNOWN) return false;
-                    bool bc = BlockSize(t.format) == 4;
-                    tex.res = CreateTexture(tex.format, bc ? (t.width + 3) & ~3u : t.width,
-                                            bc ? (t.height + 3) & ~3u : t.height, faces,
-                                            D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
-                    if (!tex.res) return false;
-                    first = false;
-                }
-                uint32_t rows = uint32_t(pixels.size() / rowPitch);
-                uint32_t alignedPitch = (rowPitch + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
-                uint64_t off;
-                uint8_t* dst = UploadAlloc(uint64_t(alignedPitch) * rows, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, off);
-                if (!dst) return false;
-                for (uint32_t r = 0; r < rows; r++) memcpy(dst + size_t(r) * alignedPitch, &pixels[size_t(r) * rowPitch], rowPitch);
-                D3D12_TEXTURE_COPY_LOCATION src{}, dstLoc{};
-                src.pResource = s->upload[s->frame].Get();
-                src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-                src.PlacedFootprint.Offset = off;
-                src.PlacedFootprint.Footprint.Format = tex.format;
-                src.PlacedFootprint.Footprint.Width = (BlockSize(t.format) == 4) ? ((t.width + 3) & ~3u) : t.width;
-                src.PlacedFootprint.Footprint.Height = (BlockSize(t.format) == 4) ? ((t.height + 3) & ~3u) : t.height;
-                src.PlacedFootprint.Footprint.Depth = 1;
-                src.PlacedFootprint.Footprint.RowPitch = alignedPitch;
-                dstLoc.pResource = tex.res.Get();
-                dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                dstLoc.SubresourceIndex = face;
-                s->list->CopyTextureRegion(&dstLoc, 0, 0, 0, &src, nullptr);
+                s->graveyard[s->frame].push_back(tex.res);
+                return false;
             }
-            Barrier(tex.res.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            Barrier(tex.res.Get(), D3D12_RESOURCE_STATE_COPY_DEST, kTextureState);
+            tex.contentHash = TextureContentHash(t, tex.faces);
+            tex.lastCheckFrame = s->frameNumber;
 
             D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
             sd.Format = tex.format;

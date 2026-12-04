@@ -428,6 +428,7 @@ namespace wolf::overlay
             ImGui::Text("Debug-Schicht: %s", st.debugLayer ? "an" : "aus (Start mit WOLF_D3D12_DEBUG=1)");
             ImGui::Text("Shader: %zu (%zu fehlgeschlagen)   Pipelines: %zu (%zu fehlgeschlagen)", st.shaders, st.shadersFailed, st.psos, st.psosFailed);
             ImGui::Text("Texturen: %zu   Render Targets: %zu   Resolve-Ziele: %zu", st.textures, st.renderTargets, st.resolvedTextures);
+            ImGui::Text("Textur-Aktualisierungen: %llu", (unsigned long long)st.textureUpdates);
             ImGui::Text("CPU-Deskriptoren: %u", st.cpuViews);
             if (st.debugLayer)
             {

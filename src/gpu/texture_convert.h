@@ -38,6 +38,9 @@ namespace wolf::xenos
 
     // Converts the top mip level (or one 3D slice / cube face) into a tightly packed host image.
     // Returns false for unsupported formats.
+    // Bytes one 2D slice / cube face occupies in guest memory (page aligned).
+    uint32_t TextureSliceBytes(const TextureInfo& info);
+
     bool ConvertTexture(const TextureInfo& info, const uint8_t* guestMemory, uint32_t face,
                         HostFormat& outFormat, std::vector<uint8_t>& out, uint32_t& outRowPitch);
 }
