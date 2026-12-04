@@ -11,6 +11,23 @@
 #include "input/input.h"
 
 #include <filesystem>
+
+#ifdef _WIN32
+// D3D12 Agility SDK: if a D3D12 folder next to the EXE holds D3D12Core.dll and d3d12SDKLayers.dll
+// (from the Microsoft.Direct3D.D3D12 NuGet package, version WOLF_D3D12_SDK_VERSION), Windows loads
+// that runtime and its debug layer (WOLF_D3D12_DEBUG=1) works without the optional "Graphics Tools".
+// Without the folder the system runtime is used as before.
+#ifndef WOLF_D3D12_SDK_VERSION
+#define WOLF_D3D12_SDK_VERSION 0
+#endif
+#if WOLF_D3D12_SDK_VERSION
+extern "C"
+{
+    __declspec(dllexport) extern const unsigned int D3D12SDKVersion = WOLF_D3D12_SDK_VERSION;
+    __declspec(dllexport) extern const char* D3D12SDKPath = ".\\D3D12\\";
+}
+#endif
+#endif
 #include <fstream>
 #include <thread>
 #include <cstdlib>

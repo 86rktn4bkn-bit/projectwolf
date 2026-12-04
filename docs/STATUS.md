@@ -24,6 +24,15 @@ Behoben: Occlusion Queries (EVENT_WRITE_ZPD → RB_SAMPLE_COUNT_ADDR = Register 
 und Spiegel des physischen Speichers bei 0xC0000000/0xE0000000. Nach dem Laden wartet das Spiel auf
 **A (Enter)** – vorher ist nur ein graues Ladebild zu sehen.
 
+000000000000. [ ] **Stand 04.12. ~22:20 – HIER WEITERMACHEN (zuerst lesen):**
+       - Marcos Log mit EXE e5bbe62: erstes Level-Bild → `Close` = **E_INVALIDARG** (ungültiger Aufruf in der Liste,
+         nach 3,1 s Texturkonvertierung), danach jedes Bild `Close` = E_FAIL (Liste nach Fehler unbrauchbar).
+         Jetzt: nach Fehlschlag neue Command-List; **D3D12 Agility SDK 1.621.0** (D3D12Core.dll + d3d12SDKLayers.dll,
+         aus Marcos Download, Lizenz erlaubt Weitergabe) wird im Ordner `D3D12\` neben der EXE mitgeliefert, die EXE
+         exportiert `D3D12SDKVersion=621` / `D3D12SDKPath`; `Diagnose-starten.bat` setzt `WOLF_D3D12_DEBUG=1` → echte
+         Microsoft-Prüfschicht ohne „Grafiktools“, Meldungen als `D3D12 debug ERROR #id:` im Log (bis 400).
+         Paket nur im Container (/tmp/agility, nicht im Repo). **Nächster Schritt: Log aus Diagnose-Lauf auswerten,
+         die genannte Zeile fixen** (Verdacht Textur-Upload/Resolve am Levelstart).
 00000000000. [ ] **Stand 04.12. ~22:10 – HIER WEITERMACHEN (zuerst lesen):**
        - **Marcos Log 22:01 (EXE b3d8341):** Device removed (0x887A0001) jetzt **sofort beim ersten Bild im Level**
          (vorher erst nach ~55 s), DRED: keine Breadcrumbs, kein Page-Fault → keine GPU-Hängung, sondern ein vom

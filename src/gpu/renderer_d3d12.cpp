@@ -398,6 +398,7 @@ namespace wolf::d3d12
 
         void SubmitFrame(bool present);
         void EvictTextures();
+        void CollectDebugMessages();
 
         void WaitIdle()
         {
@@ -1610,6 +1611,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             s->lost = true;
             LOGE("D3D12: the graphics device was removed (reason 0x%08X) - rendering stops, the game keeps running",
                  unsigned(s->device->GetDeviceRemovedReason()));
+            CollectDebugMessages();
 #ifdef _WIN32
             ComPtr<IUnknown> unk;
             dred::IData* data = nullptr;
@@ -1657,6 +1659,15 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
                 if (reported++ < 10)
                     LOGE("D3D12: command list rejected (Close 0x%08X) - frame dropped (%u draws, %u resolves); please send this log",
                          unsigned(closed), s->frameDraws, s->frameResolves);
+                CollectDebugMessages();
+                // a list whose Close failed cannot be reset: make a new one (the allocator was not executed)
+                s->list.Reset();
+                if (SUCCEEDED(s->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, s->allocators[s->frame].Get(), nullptr,
+                                                           IID_PPV_ARGS(&s->list))))
+                {
+                    Name(s->list.Get(), "projectwolf frame");
+                    s->list->Close();
+                }
             }
             else
             {
@@ -1731,7 +1742,12 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
                 auto* m = reinterpret_cast<D3D12_MESSAGE*>(buffer.data());
                 if (FAILED(s->infoQueue->GetMessage(i, m, &size))) continue;
                 std::string text(m->pDescription, m->DescriptionByteLength ? m->DescriptionByteLength - 1 : 0);
-                if (m->Severity <= D3D12_MESSAGE_SEVERITY_ERROR) LOGW("D3D12 debug: %s", text.c_str());
+                static int logged = 0;
+                if (m->Severity <= D3D12_MESSAGE_SEVERITY_WARNING && logged < 400)
+                {
+                    logged++;
+                    LOGW("D3D12 debug %s #%d: %s", m->Severity <= D3D12_MESSAGE_SEVERITY_ERROR ? "ERROR" : "warning", int(m->ID), text.c_str());
+                }
                 s->stats.debugMessages.push_back(std::move(text));
                 if (s->stats.debugMessages.size() > 300) s->stats.debugMessages.erase(s->stats.debugMessages.begin());
             }
