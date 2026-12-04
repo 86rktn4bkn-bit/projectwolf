@@ -27,4 +27,9 @@ namespace wolf
     std::string PlatformExecutableDir();
     std::string PlatformPickFolder(const char* title); // empty if cancelled/unsupported
     void PlatformMessageBox(const char* title, const char* text);
+
+    // The game keeps ~512 cache files (CACHE:\FileCacheNNN.bin) open at once, which exhausts the
+    // default C runtime limit (512 FILE* on Windows, 1024 descriptors on Linux). Raises the limit
+    // and returns the new value.
+    int PlatformRaiseOpenFileLimit();
 }

@@ -38,6 +38,7 @@ namespace wolf::xenos
         bool writesDepth = false;
         bool usesKill = false;
         bool writesPointSize = false;
+        bool structured = false;           // straight-line code (no loops/calls/jumps): safe to optimise
         uint32_t interpolatorMask = 0;     // vertex shader exports 0..15
         uint32_t instructionCount = 0;
     };

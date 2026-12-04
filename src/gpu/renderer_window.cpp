@@ -4,10 +4,13 @@
 #include "renderer.h"
 #include "gpu.h"
 #include "../core/log.h"
+#include "../core/platform.h"
 #include "../input/input.h"
 
 #include <atomic>
 #include <cstdio>
+#include <cstdarg>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <chrono>
@@ -244,6 +247,164 @@ namespace wolf
         }
     }
 
+    // Frame capture for debugging without a GPU (WOLF_FRAMEDUMP=<seconds>): the first frame after
+    // the given time is written to <exe>/framedump/frame.txt with every draw, resolve, render
+    // target, texture fetch and the translated shaders (vs_/ps_<hash>.hlsl). Local only: the
+    // shaders come from the game.
+    namespace framedump
+    {
+        static const double armAt = getenv("WOLF_FRAMEDUMP") ? atof(getenv("WOLF_FRAMEDUMP")) : -1.0;
+        static std::mutex lock;
+        static std::unordered_map<uint64_t, std::pair<uint32_t, std::vector<uint32_t>>> shaders;   // hash -> (type, words)
+        static uint64_t activeVs = 0, activePs = 0;
+        static int state = 0;          // 0 waiting, 1 capturing, 2 done
+        static std::string text;
+        static std::set<uint64_t> used;
+        static std::vector<uint32_t> resolvedThisFrame;
+        static uint32_t drawIndex = 0;
+        static auto start = std::chrono::steady_clock::now();
+
+        static float F(uint32_t r) { uint32_t v = GpuReadRegister(r); float f; memcpy(&f, &v, 4); return f; }
+        static uint32_t R(uint32_t r) { return GpuReadRegister(r); }
+
+        static void Add(const char* fmt, ...)
+        {
+            char buf[1024];
+            va_list a;
+            va_start(a, fmt);
+            vsnprintf(buf, sizeof(buf), fmt, a);
+            va_end(a);
+            text += buf;
+        }
+
+        static void OnShader(uint32_t type, const uint32_t* words, uint32_t n)
+        {
+            uint64_t h = 1469598103934665603ull;
+            for (uint32_t i = 0; i < n; i++) { h ^= words[i]; h *= 1099511628211ull; }
+            h ^= type;
+            std::lock_guard g(lock);
+            (type == 0 ? activeVs : activePs) = h;
+            if (!shaders.count(h)) shaders[h] = { type, std::vector<uint32_t>(words, words + n) };
+        }
+
+        static void DescribeTextures(uint64_t sh)
+        {
+            auto it = shaders.find(sh);
+            if (it == shaders.end()) return;
+            auto r = xenos::Translate(it->second.first == 0 ? xenos::ShaderStage::Vertex : xenos::ShaderStage::Pixel,
+                                      it->second.second.data(), uint32_t(it->second.second.size()));
+            for (auto& tf : r.textures)
+            {
+                uint32_t f[6];
+                for (int i = 0; i < 6; i++) f[i] = R(xenos::SHADER_CONSTANT_FETCH_00_0 + tf.slot * 6 + i);
+                auto t = xenos::ParseTextureFetch(f);
+                bool resolved = false;
+                for (uint32_t a : resolvedThisFrame) if (a == (t.baseAddress & 0x1FFFFFFF)) resolved = true;
+                Add("      %s tex slot %u dim %u: %s base %08X %ux%u fmt %u%s pitch %u swz %03X clamp %u/%u filter %u/%u%s\n",
+                    it->second.first == 0 ? "VS" : "PS", tf.slot, tf.dimension, t.valid ? "" : "INVALID", t.baseAddress, t.width, t.height,
+                    t.format, t.tiled ? " tiled" : "", t.pitch, t.swizzle, t.clampX, t.clampY, t.magFilter, t.minFilter,
+                    resolved ? "  <- resolved this frame" : "");
+            }
+            if (r.vertexFetches.size())
+            {
+                Add("      VS fetches:");
+                for (auto& vf : r.vertexFetches) Add(" [slot %u fmt %u stride %u off %d]", vf.fetchSlot, vf.format, vf.stride, vf.offset);
+                Add("\n");
+            }
+            if (it->second.first == 1) Add("      PS writes color mask %X%s%s\n", r.colorTargetMask, r.writesDepth ? " depth" : "", r.usesKill ? " kill" : "");
+            else Add("      VS exports interpolators %04X\n", r.interpolatorMask);
+        }
+
+        static void OnDraw(uint32_t opcode, const uint32_t* d, uint32_t count)
+        {
+            std::lock_guard g(lock);
+            if (state != 1) return;
+            uint32_t initiator = opcode == 0x22 ? (count > 1 ? d[1] : 0) : d[0];
+            uint32_t mode = R(xenos::RB_MODECONTROL) & 7;
+            uint32_t surf = R(xenos::RB_SURFACE_INFO), ci = R(xenos::RB_COLOR_INFO), di = R(xenos::RB_DEPTH_INFO);
+            if (mode == 6)
+            {
+                uint32_t cc = R(xenos::RB_COPY_CONTROL);
+                uint32_t src = cc & 7;
+                uint32_t srcInfo = src == 4 ? di : R(src == 0 ? xenos::RB_COLOR_INFO : xenos::RB_COLOR1_INFO + src - 1);
+                uint32_t dest = R(xenos::RB_COPY_DEST_BASE), pitch = R(xenos::RB_COPY_DEST_PITCH), info = R(xenos::RB_COPY_DEST_INFO);
+                Add("#%u RESOLVE src %u (edram base %u fmt %u) surface pitch %u msaa %u -> dest %08X %ux%u destinfo %08X (fmt %u endian %u) cmd %u%s%s clear %08X/%08X\n",
+                    drawIndex++, src, srcInfo & 0xFFF, (srcInfo >> 16) & 15, surf & 0x3FFF, (surf >> 16) & 3, dest,
+                    pitch & 0x3FFF, (pitch >> 16) & 0x3FFF, info, (info >> 7) & 0x3F, info & 7, (cc >> 20) & 3,
+                    (cc & 0x100) ? " +clearcolor" : "", (cc & 0x200) ? " +cleardepth" : "", R(xenos::RB_COLOR_CLEAR), R(xenos::RB_DEPTH_CLEAR));
+                Add("      window offset %08X scissor %08X-%08X vport scale %.1f %.1f off %.1f %.1f\n", R(xenos::PA_SC_WINDOW_OFFSET),
+                    R(xenos::PA_SC_WINDOW_SCISSOR_TL), R(xenos::PA_SC_WINDOW_SCISSOR_BR), F(xenos::PA_CL_VPORT_XSCALE), F(xenos::PA_CL_VPORT_YSCALE),
+                    F(xenos::PA_CL_VPORT_XOFFSET), F(xenos::PA_CL_VPORT_YOFFSET));
+                resolvedThisFrame.push_back(dest & 0x1FFFFFFF);
+                return;
+            }
+            uint32_t prim = initiator & 0x3F;
+            Add("#%u DRAW mode %u prim %u src %u n %u  VS %016llX PS %016llX\n", drawIndex++, mode, prim, (initiator >> 6) & 3, initiator >> 16,
+                (unsigned long long)activeVs, (unsigned long long)activePs);
+            Add("      surface pitch %u msaa %u | color0 base %u fmt %u | depth base %u fmt %u | c1 %08X c2 %08X c3 %08X\n",
+                surf & 0x3FFF, (surf >> 16) & 3, ci & 0xFFF, (ci >> 16) & 15, di & 0xFFF, (di >> 16) & 1,
+                R(xenos::RB_COLOR1_INFO), R(xenos::RB_COLOR2_INFO), R(xenos::RB_COLOR3_INFO));
+            Add("      depthctl %08X blend0 %08X colorctl %08X mask %08X sc_mode %08X vte %08X clip %08X\n",
+                R(xenos::RB_DEPTHCONTROL), R(xenos::RB_BLENDCONTROL0), R(xenos::RB_COLORCONTROL), R(xenos::RB_COLOR_MASK),
+                R(xenos::PA_SU_SC_MODE_CNTL), R(xenos::PA_CL_VTE_CNTL), R(xenos::PA_CL_CLIP_CNTL));
+            Add("      vport scale %.2f %.2f %.4f off %.2f %.2f %.4f window offset %08X scissor %08X-%08X\n",
+                F(xenos::PA_CL_VPORT_XSCALE), F(xenos::PA_CL_VPORT_YSCALE), F(xenos::PA_CL_VPORT_ZSCALE),
+                F(xenos::PA_CL_VPORT_XOFFSET), F(xenos::PA_CL_VPORT_YOFFSET), F(xenos::PA_CL_VPORT_ZOFFSET),
+                R(xenos::PA_SC_WINDOW_OFFSET), R(xenos::PA_SC_WINDOW_SCISSOR_TL), R(xenos::PA_SC_WINDOW_SCISSOR_BR));
+            uint32_t pc = R(xenos::SQ_PROGRAM_CNTL), misc = R(xenos::SQ_CONTEXT_MISC);
+            Add("      program_cntl %08X (vs regs %u, ps regs %u, vs exports %u, param_gen %u) context_misc %08X (param_gen_pos %u)\n",
+                pc, pc & 0x3F, (pc >> 8) & 0x3F, (pc >> 20) & 0xF, (pc >> 18) & 1, misc, (misc >> 8) & 0xFF);
+            used.insert(activeVs);
+            used.insert(activePs);
+            DescribeTextures(activeVs);
+            DescribeTextures(activePs);
+            Add("      ps c0 %.3f %.3f %.3f %.3f | c1 %.3f %.3f %.3f %.3f\n",
+                F(xenos::SHADER_CONSTANT_000_X + 1024), F(xenos::SHADER_CONSTANT_000_X + 1025), F(xenos::SHADER_CONSTANT_000_X + 1026),
+                F(xenos::SHADER_CONSTANT_000_X + 1027), F(xenos::SHADER_CONSTANT_000_X + 1028), F(xenos::SHADER_CONSTANT_000_X + 1029),
+                F(xenos::SHADER_CONSTANT_000_X + 1030), F(xenos::SHADER_CONSTANT_000_X + 1031));
+        }
+
+        static void OnPresent()
+        {
+            std::lock_guard g(lock);
+            if (state == 0 && armAt >= 0)
+            {
+                double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                if (t >= armAt)
+                {
+                    state = 1;
+                    text = "projectwolf frame dump\n";
+                    LOGI("Frame dump: capturing the next frame");
+                }
+                return;
+            }
+            if (state != 1) return;
+            state = 2;
+            namespace fs = std::filesystem;
+            fs::path dir = fs::u8path(PlatformExecutableDir()) / "framedump";
+            std::error_code ec;
+            fs::create_directories(dir, ec);
+            if (FILE* f = fopen(ToUtf8(dir / "frame.txt").c_str(), "wb")) { fwrite(text.data(), 1, text.size(), f); fclose(f); }
+            for (uint64_t h : used)
+            {
+                auto it = shaders.find(h);
+                if (it == shaders.end()) continue;
+                auto r = xenos::Translate(it->second.first == 0 ? xenos::ShaderStage::Vertex : xenos::ShaderStage::Pixel,
+                                          it->second.second.data(), uint32_t(it->second.second.size()));
+                char name[64];
+                snprintf(name, sizeof(name), "%s_%016llX.hlsl", it->second.first == 0 ? "vs" : "ps", (unsigned long long)h);
+                if (FILE* f = fopen(ToUtf8(dir / name).c_str(), "wb")) { fwrite(r.hlsl.data(), 1, r.hlsl.size(), f); fclose(f); }
+                snprintf(name, sizeof(name), "%s_%016llX.bin", it->second.first == 0 ? "vs" : "ps", (unsigned long long)h);
+                if (FILE* f = fopen(ToUtf8(dir / name).c_str(), "wb"))
+                {
+                    for (uint32_t w : it->second.second) { uint32_t be = __builtin_bswap32(w); fwrite(&be, 4, 1, f); }
+                    fclose(f);
+                }
+            }
+            LOGI("Frame dump: %u draws written to %s", drawIndex, ToUtf8(dir).c_str());
+        }
+    }
+
     bool g_dumpShaders = false;
     std::string g_shaderDumpDir;
 
@@ -253,11 +414,12 @@ namespace wolf
 #ifdef _WIN32
         d3d12::LoadShaderD3D(type, address, sizeDwords, immediate);
 #endif
-        if (census::enabled && sizeDwords && sizeDwords <= 0x4000)
+        if ((census::enabled || framedump::armAt >= 0) && sizeDwords && sizeDwords <= 0x4000)
         {
             std::vector<uint32_t> w(sizeDwords);
             for (uint32_t i = 0; i < sizeDwords; i++) w[i] = immediate ? immediate[i] : Load32(address + i * 4);
-            census::OnShader(type, w.data(), sizeDwords);
+            if (census::enabled) census::OnShader(type, w.data(), sizeDwords);
+            if (framedump::armAt >= 0) framedump::OnShader(type, w.data(), sizeDwords);
         }
         if (!g_dumpShaders || sizeDwords == 0 || sizeDwords > 0x4000) return;
         // big-endian dwords, exactly as the GPU sees them
@@ -284,6 +446,7 @@ namespace wolf
     void RendererDraw(uint32_t opcode, const uint32_t* packet, uint32_t count)
     {
         if (census::enabled) census::OnDraw();
+        if (framedump::armAt >= 0) framedump::OnDraw(opcode, packet, count);
 #ifdef _WIN32
         d3d12::DrawD3D(opcode, packet, count);
 #else
@@ -295,6 +458,7 @@ namespace wolf
     {
         if (width) s_lastWidth = width;
         if (height) s_lastHeight = height;
+        if (framedump::armAt >= 0) framedump::OnPresent();
 #ifdef _WIN32
         d3d12::PresentD3D(frontbuffer);
 #else

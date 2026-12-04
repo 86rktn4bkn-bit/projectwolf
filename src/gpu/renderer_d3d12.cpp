@@ -385,18 +385,17 @@ namespace wolf::d3d12
         }
 
         // Thread safe (runs on the worker threads as well).
-        ComPtr<ID3DBlob> CompileHlsl(const std::string& hlsl, const char* target, const char* entry)
+        ComPtr<ID3DBlob> CompileHlsl(const std::string& hlsl, const char* target, const char* entry,
+                                     UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL1)
         {
             if (ComPtr<ID3DBlob> cached = LoadCachedBlob(hlsl, target)) return cached;
             if (!s->compile) return nullptr;
             char name[64];
             std::filesystem::path cached = CachePath(hlsl, target, name);
             ComPtr<ID3DBlob> blob, errors;
-            // Optimising the long translated shaders takes seconds each on weak CPUs; the driver
-            // optimises the bytecode again anyway.
             auto t0 = std::chrono::steady_clock::now();
             HRESULT hr = s->compile(hlsl.data(), hlsl.size(), name, nullptr, nullptr, entry, target,
-                                    D3DCOMPILE_SKIP_OPTIMIZATION, 0, &blob, &errors);
+                                    flags, 0, &blob, &errors);
             auto us = uint64_t(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
             s->compileUs += us;
             if (us > 250000) LOGI("D3D12: compiling %s %s took %llu ms (%zu bytes HLSL)", target, name, (unsigned long long)(us / 1000), hlsl.size());
@@ -457,8 +456,11 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
                 raw->state = 1;
                 return;
             }
-            s->worker.Push([raw, target] {
-                ComPtr<ID3DBlob> blob = CompileHlsl(raw->info.hlsl, target, "main");
+            // Straight-line shaders compile quickly with optimisation; the pc-switch ones (loops,
+            // calls) take seconds each on weak CPUs, so those skip it.
+            UINT flags = raw->info.structured ? D3DCOMPILE_OPTIMIZATION_LEVEL1 : D3DCOMPILE_SKIP_OPTIMIZATION;
+            s->worker.Push([raw, target, flags] {
+                ComPtr<ID3DBlob> blob = CompileHlsl(raw->info.hlsl, target, "main", flags);
                 raw->blob = blob;
                 raw->state.store(blob ? 1 : 2, std::memory_order_release);
             });
@@ -993,7 +995,8 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
         void Draw(uint32_t opcode, const uint32_t* d, uint32_t count)
         {
             if (s->recording && (s->uploadCursor > kUploadSize * 3 / 4 ||
-                                 s->viewCursor + 4 * kTableSize > (s->frame + 1) * kViewDescriptorsPerFrame))
+                                 s->viewCursor + 4 * kTableSize > (s->frame + 1) * kViewDescriptorsPerFrame ||
+                                 s->samplerCursor + 32 > (s->frame + 1) * kSamplerTables * 32))
                 SubmitFrame(false);   // e.g. loading screens that draw a lot without presenting
             BeginFrame();
             uint32_t initiator = opcode == 0x22 ? (count > 1 ? d[1] : 0) : d[0];
@@ -1013,9 +1016,13 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
 
             // ---- render targets
             uint32_t surface = Reg(RB_SURFACE_INFO);
-            uint32_t pitch = std::max<uint32_t>(surface & 0x3FFF, 16);
+            // Multisampled passes (the game clears EDRAM with 4x MSAA at half resolution) cover
+            // the same EDRAM as a 1x surface of 2x the size: draw them scaled into the 1x target.
+            uint32_t msaa = (surface >> 16) & 3;
+            uint32_t msx = msaa == 2 ? 2 : 1, msy = msaa >= 1 ? 2 : 1;
+            uint32_t pitch = std::max<uint32_t>((surface & 0x3FFF) * msx, 16);
             uint32_t br = Reg(PA_SC_WINDOW_SCISSOR_BR);
-            uint32_t height = std::max<uint32_t>((br >> 16) & 0x7FFF, 16);
+            uint32_t height = std::max<uint32_t>(((br >> 16) & 0x7FFF) * msy, 16);
             height = std::min<uint32_t>(std::max<uint32_t>(height, 16), 4096);
             RenderTarget* rts[4] = {};
             DXGI_FORMAT formats[4] = {};
@@ -1199,23 +1206,23 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             float ys = (vte & 4) ? RegF(PA_CL_VPORT_YSCALE) : 1.0f, yo = (vte & 8) ? RegF(PA_CL_VPORT_YOFFSET) : 0.0f;
             float zs = (vte & 16) ? RegF(PA_CL_VPORT_ZSCALE) : 1.0f, zo = (vte & 32) ? RegF(PA_CL_VPORT_ZOFFSET) : 0.0f;
             uint32_t windowOffset = Reg(PA_SC_WINDOW_OFFSET);
-            float wox = float(int32_t(windowOffset << 17) >> 17), woy = float(int32_t(windowOffset << 1) >> 17);
+            float wox = float(int32_t(windowOffset << 17) >> 17) * msx, woy = float(int32_t(windowOffset << 1) >> 17) * msy;
             float rtW = float(rtCount ? rts[0]->width : pitch), rtH = float(rtCount ? rts[0]->height : height);
             D3D12_VIEWPORT vp{ 0, 0, rtW, rtH, 0.0f, 1.0f };
             bool screenSpace = (vte & (1 << 8)) != 0;
             if (screenSpace || !(vte & 3))
             {
                 // positions are already in pixels: map to NDC of the whole target
-                sys.ndcScale[0] = 2.0f / rtW; sys.ndcOffset[0] = -1.0f + 2.0f * wox / rtW;
-                sys.ndcScale[1] = -2.0f / rtH; sys.ndcOffset[1] = 1.0f - 2.0f * woy / rtH;
+                sys.ndcScale[0] = 2.0f * msx / rtW; sys.ndcOffset[0] = -1.0f + 2.0f * wox / rtW;
+                sys.ndcScale[1] = -2.0f * msy / rtH; sys.ndcOffset[1] = 1.0f - 2.0f * woy / rtH;
                 if (!screenSpace) { sys.ndcScale[0] = 1.0f; sys.ndcOffset[0] = 0.0f; sys.ndcScale[1] = 1.0f; sys.ndcOffset[1] = 0.0f; }
             }
             else
             {
-                vp.TopLeftX = xo - std::fabs(xs) + wox;
-                vp.Width = 2.0f * std::fabs(xs);
-                vp.TopLeftY = yo - std::fabs(ys) + woy;
-                vp.Height = 2.0f * std::fabs(ys);
+                vp.TopLeftX = (xo - std::fabs(xs)) * msx + wox;
+                vp.Width = 2.0f * std::fabs(xs) * msx;
+                vp.TopLeftY = (yo - std::fabs(ys)) * msy + woy;
+                vp.Height = 2.0f * std::fabs(ys) * msy;
                 sys.ndcScale[0] = xs < 0 ? -1.0f : 1.0f;
                 sys.ndcScale[1] = ys < 0 ? 1.0f : -1.0f;
             }
@@ -1225,12 +1232,14 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             if (vp.MaxDepth < vp.MinDepth) std::swap(vp.MinDepth, vp.MaxDepth);
             if (vp.Width < 1 || vp.Height < 1) { { s->skipped++; s->frameSkipped++; } return; }
             sys.flags[0] = Reg(VGT_INDX_OFFSET);
+            // ps_param_gen: SQ_PROGRAM_CNTL bit 18 enables it, SQ_CONTEXT_MISC bits 8-15 pick the
+            // register (post-process passes read the pixel position from it)
             uint32_t misc = Reg(SQ_CONTEXT_MISC);
-            sys.flags[1] = (misc & 0x100) ? ((misc >> 8) & 0xFF) : 0xFFFFFFFF;   // param_gen_pos
+            sys.flags[1] = (Reg(SQ_PROGRAM_CNTL) & (1u << 18)) ? ((misc >> 8) & 0xFF) : 0xFFFFFFFF;
             memcpy(sys.texSize, texSize, sizeof(texSize));
 
             uint32_t tl = Reg(PA_SC_WINDOW_SCISSOR_TL);
-            D3D12_RECT sc{ LONG(tl & 0x7FFF), LONG((tl >> 16) & 0x7FFF), LONG(br & 0x7FFF), LONG((br >> 16) & 0x7FFF) };
+            D3D12_RECT sc{ LONG((tl & 0x7FFF) * msx), LONG(((tl >> 16) & 0x7FFF) * msy), LONG((br & 0x7FFF) * msx), LONG(((br >> 16) & 0x7FFF) * msy) };
             if (sc.right <= sc.left || sc.bottom <= sc.top) sc = { 0, 0, LONG(rtW), LONG(rtH) };
 
             ID3D12PipelineState* pso = GetPso(vs, ps, rectList, rectList ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE : topoType, formats, rtCount, ds != nullptr);

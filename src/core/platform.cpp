@@ -11,10 +11,12 @@
 #include <windows.h>
 #include <shobjidl.h>
 #include <process.h>
+#include <stdio.h>
 #else
 #include <pthread.h>
 #include <unistd.h>
 #include <limits.h>
+#include <sys/resource.h>
 #endif
 
 namespace wolf
@@ -64,6 +66,14 @@ namespace wolf
         wchar_t path[MAX_PATH];
         GetModuleFileNameW(nullptr, path, MAX_PATH);
         return ToUtf8(std::filesystem::path(path).parent_path());
+    }
+
+    int PlatformRaiseOpenFileLimit()
+    {
+        // UCRT allows 8192 streams, the older msvcrt.dll (MinGW default) 2048
+        for (int n : { 8192, 4096, 2048 })
+            if (_setmaxstdio(n) != -1) return n;
+        return _getmaxstdio();
     }
 
     std::string PlatformPickFolder(const char* title)
@@ -160,6 +170,19 @@ namespace wolf
         ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);
         if (n <= 0) return ".";
         return std::filesystem::path(std::string(path, size_t(n))).parent_path().string();
+    }
+
+    int PlatformRaiseOpenFileLimit()
+    {
+        rlimit rl{};
+        if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return -1;
+        if (rl.rlim_cur < rl.rlim_max)
+        {
+            rl.rlim_cur = rl.rlim_max;
+            setrlimit(RLIMIT_NOFILE, &rl);
+            getrlimit(RLIMIT_NOFILE, &rl);
+        }
+        return rl.rlim_cur > 0x7FFFFFFF ? 0x7FFFFFFF : int(rl.rlim_cur);
     }
 
     std::string PlatformPickFolder(const char*) { return {}; }

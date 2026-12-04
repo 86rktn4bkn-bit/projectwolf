@@ -87,6 +87,7 @@ int main(int argc, char** argv)
     LogInit(ToUtf8(fs::u8path(exeDir) / "projectwolf.log"));
     LOGI("projectwolf starting (%s)", exeDir.c_str());
     CrashHandlerInstall();
+    LOGI("Open file limit: %d", PlatformRaiseOpenFileLimit());
 
     if (gameDir.empty()) gameDir = ReadIni(ini, "game_folder");
     if (g_commandLineExtra.empty()) g_commandLineExtra = ReadIni(ini, "engine_args");

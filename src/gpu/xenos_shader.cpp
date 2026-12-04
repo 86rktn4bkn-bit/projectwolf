@@ -56,6 +56,12 @@ namespace wolf::xenos
             int indent = 2;
             std::set<uint32_t> tex2d, tex3d, texCube;
 
+            // Temporaries become plain variables (r0, r1, ...) unless the shader addresses them
+            // relatively; an indexable float4 r[64] is very slow to compile and to run.
+            bool scalarRegs = false;
+            bool relativeTemps = false;
+            std::set<uint32_t> usedRegs;
+
             // last full vertex fetch (mini fetches reuse its address)
             bool haveFullFetch = false;
             uint32_t lastFetchSlot = 0, lastFetchStride = 0;
@@ -71,8 +77,13 @@ namespace wolf::xenos
 
             std::string TempIndex(uint32_t reg, bool relative)
             {
-                if (relative) return Fmt("r[clamp(xe_aL + %u, 0, 63)]", reg & 0x3F);
-                return Fmt("r[%u]", reg & 0x3F);
+                if (relative)
+                {
+                    relativeTemps = true;
+                    return Fmt("r[clamp(xe_aL + %u, 0, 63)]", reg & 0x3F);
+                }
+                usedRegs.insert(reg & 0x3F);
+                return scalarRegs ? Fmt("r%u", reg & 0x3F) : Fmt("r[%u]", reg & 0x3F);
             }
 
             std::string ConstIndex(uint32_t reg, int addressing) // 0 static, 1 a0, 2 aL
@@ -177,7 +188,7 @@ namespace wolf::xenos
                     uint32_t cb = swz & 3;
                     std::string neg = a.negate(3) ? "-" : "";
                     sa = neg + c + "." + kComp[ca];
-                    sb = neg + Fmt("r[%u].%c", reg2 & 0x3F, kComp[cb]);
+                    sb = neg + TempIndex(reg2 & 0x3F, false) + "." + kComp[cb];
                 }
                 else if (scalarUsed)
                 {
@@ -567,16 +578,85 @@ namespace wolf::xenos
 
             bool Run()
             {
-                // collect control flow instructions until the program ends
+                // collect control flow instructions until the program ends (past an end only
+                // while a forward jump still targets later instructions)
                 std::vector<uint64_t> cf;
+                uint32_t furthestTarget = 0;
                 for (uint32_t i = 0; i + 2 < count; i += 3)
                 {
                     uint64_t a = w[i] | (uint64_t(w[i + 1] & 0xFFFF) << 32);
                     uint64_t b = (w[i + 1] >> 16) | (uint64_t(w[i + 2]) << 16);
-                    cf.push_back(a);
-                    cf.push_back(b);
-                    if (IsEnd(Bits(a, 44, 4)) || IsEnd(Bits(b, 44, 4))) break;
+                    bool ended = false;
+                    for (uint64_t c : { a, b })
+                    {
+                        cf.push_back(c);
+                        uint32_t op = Bits(c, 44, 4);
+                        if (op == kCondJmp || op == kCondCall) furthestTarget = std::max(furthestTarget, Bits(c, 0, 13));
+                        if (IsEnd(op)) ended = true;
+                    }
+                    if (ended && furthestTarget < cf.size()) break;
                     if (cf.size() > 4096) break;
+                }
+
+                // Without loops and calls (only forward jumps) the program can be emitted as
+                // straight-line code: each control flow instruction runs unless a taken jump
+                // skips past it (xe_skip), instead of the pc switch inside a loop.
+                out.structured = true;
+                bool jumps = false;
+                for (size_t n = 0; n < cf.size(); n++)
+                {
+                    uint32_t op = Bits(cf[n], 44, 4);
+                    if (op == kLoopStart || op == kLoopEnd || op == kCondCall || op == kReturn) out.structured = false;
+                    if (op == kCondJmp)
+                    {
+                        jumps = true;
+                        if (Bits(cf[n], 0, 13) <= n) out.structured = false;
+                    }
+                }
+                if (out.structured)
+                {
+                    if (jumps) Line("int xe_skip = 0;");
+                    for (size_t n = 0; n < cf.size(); n++)
+                    {
+                        uint64_t c = cf[n];
+                        uint32_t op = Bits(c, 44, 4);
+                        bool cond = Bits(c, 42, 1);
+                        if (op == kCondJmp)
+                        {
+                            uint32_t address = Bits(c, 0, 13);
+                            bool uncond = Bits(c, 13, 1);
+                            bool pred = Bits(c, 14, 1);
+                            std::string test = uncond ? "true" : pred ? Fmt("xe_p0 == %s", cond ? "true" : "false")
+                                                                      : Fmt("(%s) == %s", BoolConst(Bits(c, 34, 8)).c_str(), cond ? "true" : "false");
+                            Line(Fmt("if (xe_skip <= %zu && (%s)) xe_skip = %u;", n, test.c_str(), address));
+                            continue;
+                        }
+                        if (!IsExec(op)) continue;
+                        uint32_t address = Bits(c, 0, 12), cnt = Bits(c, 12, 3), seq = Bits(c, 16, 12);
+                        if (jumps)
+                        {
+                            Line(Fmt("if (xe_skip <= %zu) {", n));
+                            indent++;
+                        }
+                        if (op == kCondExec || op == kCondExecEnd)
+                            Line(Fmt("if ((%s) == %s) {", BoolConst(Bits(c, 34, 8)).c_str(), cond ? "true" : "false"));
+                        else if (op == kCondExecPred || op == kCondExecPredEnd || op == kCondExecPredClean || op == kCondExecPredCleanEnd)
+                            Line(Fmt("if (xe_p0 == %s) {", cond ? "true" : "false"));
+                        else Line("{");
+                        indent++;
+                        EmitExecBody(address, cnt, seq);
+                        indent--;
+                        Line("}");
+                        if (jumps)
+                        {
+                            if (IsEnd(op)) Line("xe_skip = 0x7FFFFFFF;");
+                            indent--;
+                            Line("}");
+                        }
+                        // later instructions only run when a jump skipped this end
+                        if (IsEnd(op) && furthestTarget <= n) break;
+                    }
+                    return out.error.empty();
                 }
 
                 for (size_t n = 0; n < cf.size(); n++)
@@ -818,7 +898,20 @@ float4 xe_vfetch(uint addr, uint endian, uint format, bool isSigned, bool normal
         t.w = words;
         t.count = wordCount;
         t.out.stage = stage;
+        t.scalarRegs = true;
         bool ok = t.Run();
+        if (t.relativeTemps)
+        {
+            // relative temp addressing needs the indexable array
+            t = Translator{};
+            t.stage = stage;
+            t.w = words;
+            t.count = wordCount;
+            t.out.stage = stage;
+            t.scalarRegs = false;
+            ok = t.Run();
+        }
+        const bool scalar = t.scalarRegs;
 
         std::string h = "// generated by projectwolf from Xenos microcode\n";
         h += kCommon;
@@ -831,9 +924,17 @@ float4 xe_vfetch(uint addr, uint endian, uint format, bool isSigned, bool normal
         samplers.insert(t.texCube.begin(), t.texCube.end());
         for (uint32_t s : samplers) h += Fmt("SamplerState xe_samp_%u : register(s%u);\n", s, s);
 
-        const char* state =
-            "    float4 r[64];\n"
-            "    [unroll] for (int xe_i = 0; xe_i < 64; xe_i++) r[xe_i] = float4(0.0, 0.0, 0.0, 0.0);\n"
+        std::string state;
+        if (scalar)
+        {
+            for (uint32_t r : t.usedRegs) state += Fmt("    float4 r%u = float4(0.0, 0.0, 0.0, 0.0);\n", r);
+        }
+        else
+        {
+            state += "    float4 r[64];\n"
+                     "    [unroll] for (int xe_i = 0; xe_i < 64; xe_i++) r[xe_i] = float4(0.0, 0.0, 0.0, 0.0);\n";
+        }
+        state +=
             "    bool xe_p0 = false, xe_p0_next = false, xe_pushed = false;\n"
             "    float xe_ps = 0.0, xe_lod = 0.0;\n"
             "    int xe_a0 = 0, xe_a0_next = 0, xe_aL = 0;\n"
@@ -844,13 +945,13 @@ float4 xe_vfetch(uint addr, uint endian, uint format, bool isSigned, bool normal
             "    int xe_cstack[4] = { 0, 0, 0, 0 };\n"
             "    uint xe_last_vindex = 0;\n";
 
-        const char* loopHead =
+        const char* loopHead = t.out.structured ? "    {\n" :
             "    int xe_pc = 0;\n"
             "    [loop] for (int xe_guard = 0; xe_guard < 65536 && xe_pc >= 0; xe_guard++)\n"
             "    {\n"
             "    [forcecase] switch (xe_pc)\n"
             "    {\n";
-        const char* loopTail = "    }\n    }\n";
+        const char* loopTail = t.out.structured ? "    }\n" : "    }\n    }\n";
 
         if (stage == ShaderStage::Vertex)
         {
@@ -859,7 +960,8 @@ float4 xe_vfetch(uint addr, uint endian, uint format, bool isSigned, bool normal
             h += state;
             h += "    float4 xe_o[16];\n    [unroll] for (int xe_j = 0; xe_j < 16; xe_j++) xe_o[xe_j] = float4(0.0, 0.0, 0.0, 0.0);\n";
             h += "    float4 xe_opos = float4(0.0, 0.0, 0.0, 1.0), xe_opts = float4(0.0, 0.0, 0.0, 0.0);\n";
-            h += "    r[0].x = float(xe_vid + xe_flags.x);\n";
+            if (!scalar) h += "    r[0].x = float(xe_vid + xe_flags.x);\n";
+            else if (t.usedRegs.count(0)) h += "    r0.x = float(xe_vid + xe_flags.x);\n";
             h += loopHead;
             h += t.body;
             h += loopTail;
@@ -878,8 +980,21 @@ float4 xe_vfetch(uint addr, uint endian, uint format, bool isSigned, bool normal
             h += "};\n\n";
             h += "XePSOut main(XePSIn xin)\n{\n";
             h += state;
-            h += "    [unroll] for (int xe_j = 0; xe_j < 16; xe_j++) r[xe_j] = xin.o[xe_j];\n";
-            h += "    if (xe_flags.y < 64u) r[xe_flags.y] = float4(xin.pos.xy, xin.front ? 0.0 : 1.0, 0.0);\n";
+            // ps_param_gen: D3D9-style pixel position (centre at .0); the sign of X tells
+            // back-facing primitives
+            const char* paramGen = "float4((xin.front ? 1.0 : -1.0) * (xin.pos.x - 0.5), xin.pos.y - 0.5, 0.0, 0.0)";
+            if (!scalar)
+            {
+                h += "    [unroll] for (int xe_j = 0; xe_j < 16; xe_j++) r[xe_j] = xin.o[xe_j];\n";
+                h += Fmt("    if (xe_flags.y < 64u) r[xe_flags.y] = %s;\n", paramGen);
+            }
+            else
+            {
+                for (uint32_t r : t.usedRegs)
+                    if (r < 16) h += Fmt("    r%u = xin.o[%u];\n", r, r);
+                for (uint32_t r : t.usedRegs)
+                    h += Fmt("    if (xe_flags.y == %uu) r%u = %s;\n", r, r, paramGen);
+            }
             h += "    float4 xe_oc[4];\n    [unroll] for (int xe_k = 0; xe_k < 4; xe_k++) xe_oc[xe_k] = float4(0.0, 0.0, 0.0, 0.0);\n";
             h += "    float xe_odepth = xin.pos.z;\n";
             h += loopHead;
