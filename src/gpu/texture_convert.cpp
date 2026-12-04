@@ -144,18 +144,134 @@ namespace wolf::xenos
         return (sliceBytes + 4095) & ~4095u;
     }
 
+    namespace
+    {
+        uint32_t Log2Ceil(uint32_t v) { uint32_t l = 0; while ((1u << l) < v) l++; return l; }
+        uint32_t Pow2Ceil(uint32_t v) { return 1u << Log2Ceil(std::max(v, 1u)); }
+
+        // Texel offset of a level inside the packed mip tail (one 32x32-block tile holding every
+        // level whose shorter side is at most 16 texels). Returns false if the level is not packed.
+        bool PackedOffset(uint32_t width, uint32_t height, uint32_t level, uint32_t& x, uint32_t& y)
+        {
+            uint32_t lw = Log2Ceil(width), lh = Log2Ceil(height);
+            uint32_t ls = std::min(lw, lh);
+            if (ls > 4 + level) return false;
+            uint32_t base = ls > 4 ? ls - 4 : 0;
+            uint32_t pm = level - base;
+            if (pm < 3)
+            {
+                if (lw > lh) { x = 0; y = 16 >> pm; }
+                else { x = 16 >> pm; y = 0; }
+            }
+            else
+            {
+                uint32_t off = (1u << ((lw > lh ? lw : lh) - base)) >> (pm - 2);
+                if (lw > lh) { x = off; y = 0; }
+                else { x = 0; y = off; }
+            }
+            return true;
+        }
+
+        struct LevelLayout
+        {
+            uint32_t address = 0;              // physical address of the level (or of the packed tail)
+            uint32_t pitchBlocks = 0;          // storage row pitch
+            uint32_t xBlocks = 0, yBlocks = 0; // offset inside the packed tail
+            uint32_t width = 1, height = 1;    // logical size of the level (texels)
+            uint32_t faceBytes = 0;            // distance between cube faces / array slices
+        };
+
+        uint32_t LevelBytes(const TextureInfo& t, uint32_t w, uint32_t h, uint32_t& pitchBlocks)
+        {
+            uint32_t bs = BlockSize(t.format), bpb = BytesPerBlock(t.format);
+            uint32_t wb = (w + bs - 1) / bs, hb = (h + bs - 1) / bs;
+            // tiled: 32x32-block tiles; linear: rows aligned to 256 bytes
+            pitchBlocks = t.tiled ? ((wb + 31) & ~31u) : std::max(1u, (((wb * bpb) + 255) & ~255u) / bpb);
+            uint32_t rows = t.tiled ? ((hb + 31) & ~31u) : hb;
+            return ((pitchBlocks * rows * bpb) + 4095) & ~4095u;
+        }
+
+        bool GetLevelLayout(const TextureInfo& t, uint32_t level, LevelLayout& L)
+        {
+            uint32_t bs = BlockSize(t.format);
+            L.width = std::max(1u, t.width >> level);
+            L.height = std::max(1u, t.height >> level);
+            uint32_t px = 0, py = 0;
+            bool packed = t.packedMips && PackedOffset(t.width, t.height, level, px, py);
+            if (level == 0)
+            {
+                L.address = t.baseAddress & 0x1FFFFFFF;
+                L.faceBytes = TextureSliceBytes(t);
+                uint32_t wb = (t.width + bs - 1) / bs;
+                L.pitchBlocks = std::max<uint32_t>((t.pitch ? t.pitch : t.width) / bs, wb);
+                if (packed) { L.pitchBlocks = std::max(L.pitchBlocks, 32u); L.xBlocks = px / bs; L.yBlocks = py / bs; }
+                return true;
+            }
+            if (!t.mipAddress) return false;
+            // mips are stored with power-of-two sizes, one after another, each page aligned
+            uint32_t pw = Pow2Ceil(t.width), ph = Pow2Ceil(t.height);
+            uint32_t offset = 0;
+            for (uint32_t l = 1; l < level; l++)
+            {
+                uint32_t qx, qy;
+                if (t.packedMips && PackedOffset(t.width, t.height, l, qx, qy)) break;   // the tail holds the rest
+                uint32_t pitch;
+                offset += LevelBytes(t, std::max(1u, pw >> l), std::max(1u, ph >> l), pitch) * (t.dimension == 3 ? 6 : 1);
+            }
+            uint32_t storeLevel = level;
+            if (packed)
+            {
+                // the tail is laid out like the first packed level
+                uint32_t first = level;
+                while (first > 1)
+                {
+                    uint32_t qx, qy;
+                    if (!PackedOffset(t.width, t.height, first - 1, qx, qy)) break;
+                    first--;
+                }
+                storeLevel = first;
+                L.xBlocks = px / bs;
+                L.yBlocks = py / bs;
+            }
+            L.address = (t.mipAddress & 0x1FFFFFFF) + offset;
+            L.faceBytes = LevelBytes(t, std::max(1u, pw >> storeLevel), std::max(1u, ph >> storeLevel), L.pitchBlocks);
+            if (packed && t.tiled) L.pitchBlocks = std::max(L.pitchBlocks, 32u);
+            return true;
+        }
+    }
+
+    uint32_t TextureLevelCount(const TextureInfo& t)
+    {
+        if (!t.mipAddress) return 1;
+        uint32_t maxLevels = Log2Ceil(std::max(t.width, t.height)) + 1;
+        return std::clamp<uint32_t>(t.mipMaxLevel + 1, 1, maxLevels);
+    }
+
+    uint32_t TextureMipChainBytes(const TextureInfo& t)
+    {
+        uint32_t n = TextureLevelCount(t);
+        if (n <= 1) return 0;
+        LevelLayout L;
+        if (!GetLevelLayout(t, n - 1, L)) return 0;
+        return (L.address - (t.mipAddress & 0x1FFFFFFF)) + L.faceBytes * (t.dimension == 3 ? 6 : 1);
+    }
+
     bool ConvertTexture(const TextureInfo& t, const uint8_t* mem, uint32_t face, HostFormat& outFormat,
                         std::vector<uint8_t>& out, uint32_t& outRowPitch)
     {
+        return ConvertTextureLevel(t, mem, face, 0, outFormat, out, outRowPitch);
+    }
+
+    bool ConvertTextureLevel(const TextureInfo& t, const uint8_t* mem, uint32_t face, uint32_t level, HostFormat& outFormat,
+                             std::vector<uint8_t>& out, uint32_t& outRowPitch)
+    {
         outFormat = HostFormatFor(t.format);
         if (outFormat == HostFormat::Unsupported) return false;
+        LevelLayout L;
+        if (!GetLevelLayout(t, level, L)) return false;
         uint32_t bs = BlockSize(t.format), bpb = BytesPerBlock(t.format);
-        uint32_t wBlocks = (t.width + bs - 1) / bs, hBlocks = (t.height + bs - 1) / bs;
-        uint32_t pitchBlocks = std::max<uint32_t>((t.pitch ? t.pitch : t.width) / bs, wBlocks);
-        uint32_t alignedH = (hBlocks + 31) & ~31u;
-        uint32_t sliceBytes = (t.tiled ? ((pitchBlocks + 31) & ~31u) * alignedH : pitchBlocks * hBlocks) * bpb;
-        sliceBytes = (sliceBytes + 4095) & ~4095u;
-        uint32_t base = (t.baseAddress & 0x1FFFFFFF) + face * sliceBytes;
+        uint32_t wBlocks = (L.width + bs - 1) / bs, hBlocks = (L.height + bs - 1) / bs;
+        uint32_t base = L.address + face * L.faceBytes;
 
         bool expand = (t.format == 3 || t.format == 4 || t.format == 15 || t.format == 7 || t.format == 24);
         uint32_t outBpb = expand ? 4 : bpb;
@@ -167,7 +283,8 @@ namespace wolf::xenos
         {
             for (uint32_t x = 0; x < wBlocks; x++)
             {
-                uint32_t blockIndex = t.tiled ? TiledOffset2D(x, y, pitchBlocks, bpb) : y * pitchBlocks + x;
+                uint32_t bx = x + L.xBlocks, by = y + L.yBlocks;
+                uint32_t blockIndex = t.tiled ? TiledOffset2D(bx, by, L.pitchBlocks, bpb) : by * L.pitchBlocks + bx;
                 uint64_t src = uint64_t(base) + uint64_t(blockIndex) * bpb;
                 if (src + bpb > 0x20000000) continue;
                 memcpy(block, mem + src, bpb);

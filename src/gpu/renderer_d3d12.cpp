@@ -155,6 +155,7 @@ namespace wolf::d3d12
             uint64_t contentHash = 0;      // sparse hash of the guest data, to notice updates
             uint64_t lastCheckFrame = ~0ull;
             uint32_t faces = 1;
+            uint32_t levels = 1;
         };
 
         struct State
@@ -297,7 +298,8 @@ namespace wolf::d3d12
         }
 
         ComPtr<ID3D12Resource> CreateTexture(DXGI_FORMAT fmt, uint32_t w, uint32_t h, uint32_t depthOrArray, D3D12_RESOURCE_DIMENSION dim,
-                                             D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE* clear = nullptr)
+                                             D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE* clear = nullptr,
+                                             uint32_t mipLevels = 1)
         {
             D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
             D3D12_RESOURCE_DESC d{};
@@ -305,7 +307,7 @@ namespace wolf::d3d12
             d.Width = w;
             d.Height = h;
             d.DepthOrArraySize = uint16_t(depthOrArray);
-            d.MipLevels = 1;
+            d.MipLevels = uint16_t(mipLevels);
             d.Format = fmt;
             d.SampleDesc.Count = 1;
             d.Flags = flags;
@@ -614,14 +616,23 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             const uint8_t* p = g_base + kPhysicalHeapBase + base;
             uint64_t stride = std::max<uint64_t>(256, (size / 4096) & ~15ull);
             uint64_t h = 1469598103934665603ull;
-            for (uint64_t o = 0; o + 16 <= size; o += stride)
-            {
-                uint64_t a, b;
-                memcpy(&a, p + o, 8);
-                memcpy(&b, p + o + 8, 8);
-                h = (h ^ a) * 1099511628211ull;
-                h = (h ^ b) * 1099511628211ull;
-            }
+            auto mix = [&](const uint8_t* q, uint64_t n) {
+                uint64_t st = std::max<uint64_t>(256, (n / 4096) & ~15ull);
+                for (uint64_t o = 0; o + 16 <= n; o += st)
+                {
+                    uint64_t a, b;
+                    memcpy(&a, q + o, 8);
+                    memcpy(&b, q + o + 8, 8);
+                    h = (h ^ a) * 1099511628211ull;
+                    h = (h ^ b) * 1099511628211ull;
+                }
+            };
+            mix(p, size);
+            (void)stride;
+            // the CPU updates lower levels on their own (virtual texture page table)
+            uint32_t mipBytes = TextureMipChainBytes(t);
+            uint32_t mipBase = t.mipAddress & 0x1FFFFFFF;
+            if (mipBytes && uint64_t(mipBase) + mipBytes <= 0x20000000ull) mix(g_base + kPhysicalHeapBase + mipBase, mipBytes);
             return h;
         }
 
@@ -632,10 +643,12 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             std::vector<uint8_t> pixels;
             uint32_t rowPitch;
             bool bc = BlockSize(t.format) == 4;
-            for (uint32_t face = 0; face < tex.faces; face++)
+            for (uint32_t sub = 0; sub < tex.faces * tex.levels; sub++)
             {
+                uint32_t face = sub / tex.levels, level = sub % tex.levels;
+                uint32_t lw = std::max(1u, t.width >> level), lh = std::max(1u, t.height >> level);
                 auto c0 = std::chrono::steady_clock::now();
-                bool converted = ConvertTexture(t, g_base + kPhysicalHeapBase, face, hf, pixels, rowPitch);
+                bool converted = ConvertTextureLevel(t, g_base + kPhysicalHeapBase, face, level, hf, pixels, rowPitch);
                 s->textureMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
                 if (!converted) return false;
                 uint32_t rows = uint32_t(pixels.size() / rowPitch);
@@ -649,14 +662,17 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
                 src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
                 src.PlacedFootprint.Offset = off;
                 src.PlacedFootprint.Footprint.Format = tex.format;
-                src.PlacedFootprint.Footprint.Width = bc ? ((t.width + 3) & ~3u) : t.width;
-                src.PlacedFootprint.Footprint.Height = bc ? ((t.height + 3) & ~3u) : t.height;
+                src.PlacedFootprint.Footprint.Width = bc ? ((lw + 3) & ~3u) : lw;
+                src.PlacedFootprint.Footprint.Height = bc ? ((lh + 3) & ~3u) : lh;
                 src.PlacedFootprint.Footprint.Depth = 1;
                 src.PlacedFootprint.Footprint.RowPitch = alignedPitch;
                 dstLoc.pResource = tex.res.Get();
                 dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                dstLoc.SubresourceIndex = face;
-                s->list->CopyTextureRegion(&dstLoc, 0, 0, 0, &src, nullptr);
+                dstLoc.SubresourceIndex = sub;
+                D3D12_BOX box{ 0, 0, 0, bc ? ((lw + 3) & ~3u) : lw, bc ? ((lh + 3) & ~3u) : lh, 1 };
+                // block-compressed levels below 4x4 are copied as one whole block
+                if (bc && level > 0) { box.right = std::max(4u, box.right); box.bottom = std::max(4u, box.bottom); }
+                s->list->CopyTextureRegion(&dstLoc, 0, 0, 0, &src, bc && level > 0 && (lw < 4 || lh < 4) ? nullptr : &box);
             }
             return true;
         }
@@ -711,8 +727,16 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             tex.format = DxgiFor(HostFormatFor(t.format));
             if (tex.format == DXGI_FORMAT_UNKNOWN) return false;
             bool bc = BlockSize(t.format) == 4;
-            tex.res = CreateTexture(tex.format, bc ? (t.width + 3) & ~3u : t.width, bc ? (t.height + 3) & ~3u : t.height, tex.faces,
-                                    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            uint32_t resW = bc ? (t.width + 3) & ~3u : t.width, resH = bc ? (t.height + 3) & ~3u : t.height;
+            if (dimension != 3)
+            {
+                // all mip levels: the virtual texture page table only has entries in the lower ones
+                uint32_t maxLevels = 1;
+                while ((std::max(resW, resH) >> maxLevels) > 0) maxLevels++;
+                tex.levels = std::min(TextureLevelCount(t), maxLevels);
+            }
+            tex.res = CreateTexture(tex.format, resW, resH, tex.faces, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE,
+                                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, tex.levels);
             if (!tex.res) return false;
             if (!UploadTextureData(tex, t))
             {
@@ -734,7 +758,7 @@ void main(triangle XeVSOut v[3], inout TriangleStream<XeVSOut> stream)
             else
             {
                 sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                sd.Texture2D.MipLevels = 1;
+                sd.Texture2D.MipLevels = tex.levels;
             }
             tex.srv = CpuView();
             s->device->CreateShaderResourceView(tex.res.Get(), &sd, tex.srv);

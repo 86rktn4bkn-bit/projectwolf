@@ -48,4 +48,11 @@ namespace wolf::xenos
 
     bool ConvertTexture(const TextureInfo& info, const uint8_t* guestMemory, uint32_t face,
                         HostFormat& outFormat, std::vector<uint8_t>& out, uint32_t& outRowPitch);
+
+    // Mip levels: how many the fetch constant describes, the guest bytes of levels 1..n-1, and
+    // the conversion of one level (logical size max(1, size >> level)).
+    uint32_t TextureLevelCount(const TextureInfo& info);
+    uint32_t TextureMipChainBytes(const TextureInfo& info);
+    bool ConvertTextureLevel(const TextureInfo& info, const uint8_t* guestMemory, uint32_t face, uint32_t level,
+                             HostFormat& outFormat, std::vector<uint8_t>& out, uint32_t& outRowPitch);
 }

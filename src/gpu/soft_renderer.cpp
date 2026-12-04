@@ -80,6 +80,8 @@ namespace wolf::soft
         {
             uint32_t width = 0, height = 0, faces = 1;
             std::vector<float> texels;     // RGBA float, faces * height * width
+            struct Level { uint32_t width, height; std::vector<float> texels; };
+            std::vector<Level> mips;       // levels 1.. (2D only)
             uint32_t swizzle = 0x688;      // xenos component select (0-3, 4 = 0, 5 = 1); 0x688 = identity
         };
 
@@ -130,14 +132,12 @@ namespace wolf::soft
         }
 
         // Converts one face with the shared converter and expands it to float RGBA.
-        bool DecodeFace(const TextureInfo& t, uint32_t face, Texture& tex)
+        bool DecodeLevel(const TextureInfo& t, uint32_t face, uint32_t level, uint32_t w, uint32_t h, float* dst)
         {
             HostFormat hf;
             std::vector<uint8_t> px;
             uint32_t rowPitch;
-            if (!ConvertTexture(t, g_base + kPhysicalHeapBase, face, hf, px, rowPitch)) return false;
-            uint32_t w = t.width, h = t.height;
-            float* dst = &tex.texels[size_t(face) * w * h * 4];
+            if (!ConvertTextureLevel(t, g_base + kPhysicalHeapBase, face, level, hf, px, rowPitch)) return false;
             auto put = [&](uint32_t x, uint32_t y, float r, float g, float b, float a) {
                 if (x >= w || y >= h) return;
                 float* p = dst + (size_t(y) * w + x) * 4;
@@ -210,6 +210,11 @@ namespace wolf::soft
                 }
             }
             return true;
+        }
+
+        bool DecodeFace(const TextureInfo& t, uint32_t face, Texture& tex)
+        {
+            return DecodeLevel(t, face, 0, t.width, t.height, &tex.texels[size_t(face) * t.width * t.height * 4]);
         }
 
         // ------------------------------------------------------------------ render targets
@@ -448,6 +453,27 @@ namespace wolf::soft
             nt.texels.assign(size_t(nt.faces) * nt.width * nt.height * 4, 0.0f);
             for (uint32_t face = 0; face < nt.faces; face++)
                 if (!DecodeFace(t, face, nt)) return nullptr;
+            if (dim != 3)
+                for (uint32_t level = 1; level < TextureLevelCount(t); level++)
+                {
+                    Texture::Level L;
+                    L.width = std::max(1u, t.width >> level);
+                    L.height = std::max(1u, t.height >> level);
+                    L.texels.assign(size_t(L.width) * L.height * 4, 0.0f);
+                    if (!DecodeLevel(t, 0, level, L.width, L.height, L.texels.data())) break;
+                    nt.mips.push_back(std::move(L));
+                }
+            if (t.format == 4 && t.width == 512)
+            {
+                std::string st;
+                auto count = [](const std::vector<float>& v) { size_t n = 0; for (size_t i = 0; i < v.size(); i += 4) if (v[i] || v[i + 1] || v[i + 2]) n++; return n; };
+                st += std::to_string(count(nt.texels));
+                for (auto& L : nt.mips) st += " " + std::to_string(count(L.texels));
+                LOGI("Software renderer: page table %08X non-zero texels per level: %s (mip address %08X)", t.baseAddress, st.c_str(), t.mipAddress);
+                SaveImage("pagetable_l0.png", nt.texels.data(), nt.width, nt.width, nt.height);
+                for (size_t li = 0; li < nt.mips.size(); li++)
+                    SaveImage("pagetable_l" + std::to_string(li + 1) + ".png", nt.mips[li].texels.data(), nt.mips[li].width, nt.mips[li].width, nt.mips[li].height);
+            }
             if (s.frameIndex == 0 && nt.width * nt.height <= 512 * 512)
             {
                 char name[96];
@@ -478,17 +504,26 @@ namespace wolf::soft
             }
         }
 
-        V4 Fetch(const Texture& t, uint32_t face, int x, int y)
+        struct LevelView { uint32_t width, height; const float* texels; };
+
+        V4 Fetch(const LevelView& t, int x, int y)
         {
             x = std::clamp(x, 0, int(t.width) - 1);
             y = std::clamp(y, 0, int(t.height) - 1);
-            const float* p = &t.texels[((size_t(face) * t.height + y) * t.width + x) * 4];
+            const float* p = &t.texels[(size_t(y) * t.width + x) * 4];
             return Make(p[0], p[1], p[2], p[3]);
         }
 
-        V4 Sample2D(const Binding& b, uint32_t face, float u, float v)
+        V4 Sample2D(const Binding& b, uint32_t face, float u, float v, float lod = 0.0f)
         {
-            const Texture& t = *b.tex;
+            const Texture& tex = *b.tex;
+            LevelView t{ tex.width, tex.height, &tex.texels[size_t(face) * tex.width * tex.height * 4] };
+            int level = int(std::floor(lod + 0.5f));
+            if (level > 0 && !tex.mips.empty() && face == 0)
+            {
+                const auto& L = tex.mips[std::min<size_t>(level, tex.mips.size()) - 1];
+                t = { L.width, L.height, L.texels.data() };
+            }
             bool border = false;
             u = Wrap(u, b.clampX, border);
             v = Wrap(v, b.clampY, border);
@@ -500,7 +535,7 @@ namespace wolf::soft
                 int x = int(std::floor(fx)), y = int(std::floor(fy));
                 if (b.clampX == 0) x = ((x % int(t.width)) + int(t.width)) % int(t.width);
                 if (b.clampY == 0) y = ((y % int(t.height)) + int(t.height)) % int(t.height);
-                r = Fetch(t, face, x, y);
+                r = Fetch(t, x, y);
             }
             else
             {
@@ -512,7 +547,7 @@ namespace wolf::soft
                 auto wrapI = [](int c, int n, bool wrap) { return wrap ? ((c % n) + n) % n : c; };
                 x0 = wrapI(x0, t.width, b.clampX == 0); x1 = wrapI(x1, t.width, b.clampX == 0);
                 y0 = wrapI(y0, t.height, b.clampY == 0); y1 = wrapI(y1, t.height, b.clampY == 0);
-                V4 a = Fetch(t, face, x0, y0), bb = Fetch(t, face, x1, y0), c = Fetch(t, face, x0, y1), d = Fetch(t, face, x1, y1);
+                V4 a = Fetch(t, x0, y0), bb = Fetch(t, x1, y0), c = Fetch(t, x0, y1), d = Fetch(t, x1, y1);
                 for (int i = 0; i < 4; i++)
                     r[i] = (a[i] * (1 - ax) + bb[i] * ax) * (1 - ay) + (c[i] * (1 - ax) + d[i] * ax) * ay;
             }
@@ -520,7 +555,7 @@ namespace wolf::soft
             V4 o;
             for (int i = 0; i < 4; i++)
             {
-                uint32_t sel = (t.swizzle >> (3 * i)) & 7;
+                uint32_t sel = (tex.swizzle >> (3 * i)) & 7;
                 o[i] = sel < 4 ? r[sel] : sel == 4 ? 0.0f : 1.0f;
             }
             return o;
@@ -602,6 +637,11 @@ namespace wolf::soft
             V4 o[16], opos, opts, oc[4];
             float odepth = 0;
             bool killed = false;
+            // texture LOD from neighbouring pixels: they run first and record their coordinates
+            std::vector<float>* recordUV = nullptr;
+            const std::vector<float>* nbX = nullptr;
+            const std::vector<float>* nbY = nullptr;
+            uint32_t fetchIndex = 0;
 
             const float* C(int i) const { return &k->c[std::clamp(i, 0, 255) * 4]; }
             bool BoolConst(uint32_t i) const { return (k->boolRegs[i / 32] >> (i % 32)) & 1; }
@@ -980,10 +1020,22 @@ namespace wolf::soft
                     else
                     {
                         float u = tc[0] + ox * b.invW, v = dim == 0 ? 0.5f : tc[1] + oy * b.invH;
-                        f = Sample2D(b, 0, u, v);
+                        float tu = u * float(b.tex->width), tv = v * float(b.tex->height);
+                        float bias = float(int32_t(Bits(w2, 2, 7) << 25) >> 25) / 32.0f;
+                        float level = lod + bias;
+                        if (recordUV) { recordUV->push_back(tu); recordUV->push_back(tv); }
+                        if (nbX && nbY && fetchIndex * 2 + 1 < nbX->size() && fetchIndex * 2 + 1 < nbY->size())
+                        {
+                            float dux = (*nbX)[fetchIndex * 2] - tu, dvx = (*nbX)[fetchIndex * 2 + 1] - tv;
+                            float duy = (*nbY)[fetchIndex * 2] - tu, dvy = (*nbY)[fetchIndex * 2 + 1] - tv;
+                            float rho = std::max(std::sqrt(dux * dux + dvx * dvx), std::sqrt(duy * duy + dvy * dvy));
+                            if (rho > 0 && std::isfinite(rho)) level += std::log2(rho);
+                        }
+                        fetchIndex++;
+                        f = Sample2D(b, 0, u, v, std::max(level, 0.0f));
                         if (g_tracing)
-                            LOGI("  tfetch slot %u uv %.5f %.5f -> %.4f %.4f %.4f %.4f (tex %ux%u%s)", slot, u, v, f[0], f[1], f[2], f[3],
-                                 b.tex->width, b.tex->height, b.resolvedTex ? " resolved" : "");
+                            LOGI("  tfetch slot %u uv %.5f %.5f lod %.2f (mips %zu) -> %.4f %.4f %.4f %.4f (tex %ux%u%s)", slot, u, v, level,
+                                 b.tex->mips.size(), f[0], f[1], f[2], f[3], b.tex->width, b.tex->height, b.resolvedTex ? " resolved" : "");
                     }
                 }
                 else
@@ -1101,6 +1153,7 @@ namespace wolf::soft
             int cull;              // 0 none, 1 front, 2 back
             bool frontCcw;
             uint32_t paramGen;
+            bool usesMips = false;
             bool depthOnly;
         };
 
@@ -1213,17 +1266,30 @@ namespace wolf::soft
                     uint32_t func = (d.depthCtl >> 4) & 7;
                     if (depthEnabled && !late && !DepthPass(func, z, *dp)) { g_depthFail++; continue; }
 
-                    // perspective correct interpolation
-                    float p0 = l0 * iw[0], p1 = l1 * iw[1], p2 = l2 * iw[2];
-                    float pw = 1.0f / (p0 + p1 + p2);
-                    p0 *= pw; p1 *= pw; p2 *= pw;
-                    for (int i = 0; i < 64; i++) inv.r[i] = V4{};
-                    inv.p0 = false; inv.a0 = 0; inv.aL = 0; inv.ps = 0; inv.lod = 0; inv.killed = false; inv.haveFull = false;
-                    for (int i = 0; i < 4; i++) inv.oc[i] = V4{};
-                    inv.odepth = z;
-                    for (int i = 0; i < 16; i++)
-                        for (int cc = 0; cc < 4; cc++) inv.r[i][cc] = a.o[i][cc] * p0 + b.o[i][cc] * p1 + c.o[i][cc] * p2;
-                    if (d.paramGen < 64) inv.r[d.paramGen] = Make(front ? float(x) : -float(x), float(y), 0, 0);
+                    auto setup = [&](Invocation& v, float qx, float qy, int ix, int iy) {
+                        float f0 = edge(1, 2, qx, qy) * invArea, f1 = edge(2, 0, qx, qy) * invArea, f2 = edge(0, 1, qx, qy) * invArea;
+                        float q0 = f0 * iw[0], q1 = f1 * iw[1], q2 = f2 * iw[2];
+                        float qw = 1.0f / (q0 + q1 + q2);
+                        q0 *= qw; q1 *= qw; q2 *= qw;
+                        for (int i = 0; i < 64; i++) v.r[i] = V4{};
+                        v.p0 = false; v.a0 = 0; v.aL = 0; v.ps = 0; v.lod = 0; v.killed = false; v.haveFull = false; v.fetchIndex = 0;
+                        for (int i = 0; i < 4; i++) v.oc[i] = V4{};
+                        v.odepth = z;
+                        for (int i = 0; i < 16; i++)
+                            for (int cc = 0; cc < 4; cc++) v.r[i][cc] = a.o[i][cc] * q0 + b.o[i][cc] * q1 + c.o[i][cc] * q2;
+                        if (d.paramGen < 64) v.r[d.paramGen] = Make(front ? float(ix) : -float(ix), float(iy), 0, 0);
+                    };
+                    std::vector<float> uvX, uvY;
+                    inv.nbX = inv.nbY = nullptr;
+                    if (d.usesMips)
+                    {
+                        Invocation nb;
+                        nb.sh = d.ps; nb.k = &d.pk; nb.pixel = true;
+                        setup(nb, px + 1, py, x + 1, y); nb.recordUV = &uvX; nb.Run();
+                        setup(nb, px, py + 1, x, y + 1); nb.recordUV = &uvY; nb.Run();
+                        inv.nbX = &uvX; inv.nbY = &uvY;
+                    }
+                    setup(inv, px, py, x, y);
                     g_tracing = (x == g_traceX && y == g_traceY);
                     if (g_tracing)
                     {
@@ -1519,6 +1585,7 @@ namespace wolf::soft
             d->paramGen = (Reg(SQ_PROGRAM_CNTL) & (1u << 18)) ? ((misc >> 8) & 0xFF) : 0xFFFFFFFF;
             LoadConsts(d->vk, false, *vs);
             LoadConsts(d->pk, true, *ps);
+            for (auto& b : d->pk.tex) if (b.tex && !b.tex->mips.empty()) d->usesMips = true;
 
             // indices
             std::vector<uint32_t> idx;
